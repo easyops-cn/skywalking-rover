@@ -27,14 +27,14 @@ import (
 )
 
 func init() {
-	registerKernelLogBuilder(common.LogTypeConnect, connectLogBuilder)
+	RegisterKernelLogBuilder(common.LogTypeConnect, connectLogBuilder)
 }
 
 func SendConnectEvent(context *common.AccessLogContext, event *events.SocketConnectEvent, socketPair *ip.SocketPair) {
-	context.Queue.AppendKernelLog(common.LogTypeConnect, &common.ConnectEventWithSocket{
+	context.Queue.AppendKernelLog(common.NewKernelLogEvent(common.LogTypeConnect, &common.ConnectEventWithSocket{
 		SocketConnectEvent: event,
 		SocketPair:         socketPair,
-	})
+	}))
 }
 
 func connectLogBuilder(event events.Event) *v3.AccessLogKernelLog {

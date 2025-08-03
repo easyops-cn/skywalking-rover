@@ -20,6 +20,8 @@ package layer7
 import (
 	"context"
 
+	"github.com/apache/skywalking-rover/pkg/tools/buffer"
+
 	profiling "github.com/apache/skywalking-rover/pkg/profiling/task/base"
 	analyzeBase "github.com/apache/skywalking-rover/pkg/profiling/task/network/analyze/events"
 	"github.com/apache/skywalking-rover/pkg/profiling/task/network/analyze/layer7/protocols"
@@ -29,24 +31,24 @@ import (
 )
 
 func (l *Listener) initSocketDataQueue(parallels, queueSize int, config *profiling.TaskConfig) {
-	l.socketDataQueue = btf.NewEventQueue(parallels, queueSize, func() btf.PartitionContext {
+	l.socketDataQueue = btf.NewEventQueue("socket data resolver", parallels, queueSize, func(_ int) btf.PartitionContext {
 		return NewSocketDataPartitionContext(l, config)
 	})
 }
 
 func (l *Listener) startSocketData(ctx context.Context, bpfLoader *bpf.Loader) {
 	// socket buffer data
-	l.socketDataQueue.RegisterReceiver(bpfLoader.SocketDataUploadEventQueue, l.protocolPerCPUBuffer, func() interface{} {
-		return &analyzeBase.SocketDataUploadEvent{}
-	}, func(data interface{}) string {
-		return data.(*analyzeBase.SocketDataUploadEvent).GenerateConnectionID()
+	l.socketDataQueue.RegisterReceiver(bpfLoader.SocketDataUploadQueue, l.protocolPerCPUBuffer, 1, func() interface{} {
+		return &analyzeBase.SocketDataUploadEvent{Buffer: *buffer.BorrowNewBuffer()}
+	}, func(data interface{}) int {
+		return int(data.(*analyzeBase.SocketDataUploadEvent).ConnectionID)
 	})
 
 	// socket detail
-	l.socketDataQueue.RegisterReceiver(bpfLoader.SocketDetailDataQueue, l.protocolPerCPUBuffer, func() interface{} {
+	l.socketDataQueue.RegisterReceiver(bpfLoader.SocketDetailDataQueue, l.protocolPerCPUBuffer, 1, func() interface{} {
 		return &analyzeBase.SocketDetailEvent{}
-	}, func(data interface{}) string {
-		return data.(*analyzeBase.SocketDetailEvent).GenerateConnectionID()
+	}, func(data interface{}) int {
+		return int(data.(*analyzeBase.SocketDetailEvent).ConnectionID)
 	})
 
 	l.socketDataQueue.Start(ctx, bpfLoader.Linker)

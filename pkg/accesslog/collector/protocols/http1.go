@@ -19,6 +19,7 @@ package protocols
 
 import (
 	"container/list"
+	"fmt"
 	"io"
 
 	"github.com/apache/skywalking-rover/pkg/accesslog/common"
@@ -33,43 +34,66 @@ import (
 )
 
 var http1Log = logger.GetLogger("accesslog", "collector", "protocols", "http1")
+var http1AnalyzeMaxRetryCount = 3
 
-func init() {
-	registeredProtocols[enums.ConnectionProtocolHTTP] = func(ctx *common.AccessLogContext) Protocol {
-		return &HTTP1Protocol{ctx: ctx}
-	}
+type HTTP1ProtocolAnalyzer interface {
+	HandleHTTPData(metrics *HTTP1Metrics, connection *PartitionConnection,
+		request *reader.Request, response *reader.Response) error
+	OnProtocolBreak(metrics *HTTP1Metrics, connection *PartitionConnection)
 }
 
 type HTTP1Protocol struct {
-	ctx *common.AccessLogContext
+	ctx      *common.AccessLogContext
+	analyzer HTTP1ProtocolAnalyzer
+	reader   *reader.Reader
+}
+
+func NewHTTP1Analyzer(ctx *common.AccessLogContext, analyze HTTP1ProtocolAnalyzer) *HTTP1Protocol {
+	protocol := &HTTP1Protocol{ctx: ctx, reader: reader.NewReader()}
+	if analyze == nil {
+		protocol.analyzer = protocol
+	} else {
+		protocol.analyzer = analyze
+	}
+	return protocol
 }
 
 type HTTP1Metrics struct {
-	connectionID uint64
-	randomID     uint64
+	ConnectionID uint64
+	RandomID     uint64
 
-	halfRequests *list.List
+	halfRequests      *list.List
+	analyzeUnFinished *list.List
 }
 
 func (p *HTTP1Protocol) GenerateConnection(connectionID, randomID uint64) ProtocolMetrics {
 	return &HTTP1Metrics{
-		connectionID: connectionID,
-		randomID:     randomID,
-		halfRequests: list.New(),
+		ConnectionID:      connectionID,
+		RandomID:          randomID,
+		halfRequests:      list.New(),
+		analyzeUnFinished: list.New(),
 	}
 }
 
-func (p *HTTP1Protocol) Analyze(metrics ProtocolMetrics, buf *buffer.Buffer, _ *AnalyzeHelper) error {
-	http1Metrics := metrics.(*HTTP1Metrics)
+type HTTP1AnalyzeUnFinished struct {
+	request    *reader.Request
+	response   *reader.Response
+	retryCount int
+}
+
+func (p *HTTP1Protocol) Analyze(connection *PartitionConnection, _ *AnalyzeHelper) error {
+	metrics := connection.Metrics(enums.ConnectionProtocolHTTP).(*HTTP1Metrics)
+	buf := connection.Buffer(enums.ConnectionProtocolHTTP)
 	http1Log.Debugf("ready to analyze HTTP/1 protocol data, connection ID: %d, random ID: %d, data len: %d",
-		http1Metrics.connectionID, http1Metrics.randomID, buf.DataLength())
+		metrics.ConnectionID, metrics.RandomID, buf.DataLength())
+	p.handleUnFinishedEvents(metrics, connection)
 	buf.ResetForLoopReading()
 	for {
 		if !buf.PrepareForReading() {
 			return nil
 		}
 
-		messageType, err := reader.IdentityMessageType(buf)
+		messageType, err := p.reader.IdentityMessageType(buf)
 		if err != nil {
 			http1Log.Debugf("failed to identity message type, %v", err)
 			if buf.SkipCurrentElement() {
@@ -81,19 +105,28 @@ func (p *HTTP1Protocol) Analyze(metrics ProtocolMetrics, buf *buffer.Buffer, _ *
 		var result enums.ParseResult
 		switch messageType {
 		case reader.MessageTypeRequest:
-			result, _ = p.handleRequest(metrics, buf)
+			result, err = p.handleRequest(metrics, buf)
 		case reader.MessageTypeResponse:
-			result, _ = p.handleResponse(metrics, buf)
+			result, err = p.handleResponse(metrics, connection, buf)
 		case reader.MessageTypeUnknown:
 			result = enums.ParseResultSkipPackage
 		}
+		if err != nil {
+			http1Log.Debugf("failed to handle HTTP/1.x protocol, connection ID: %d, random ID: %d, data id: %d, type: %d, error: %v",
+				metrics.ConnectionID, metrics.RandomID, buf.Position().DataID(), messageType, err)
+		}
 
+		http1Log.Debugf("readed message, messageType: %v, buf: %p, data id: %d, "+
+			"connection ID: %d, random ID: %d, metrics : %p, handle result: %d",
+			messageType, buf, buf.Position().DataID(), metrics.ConnectionID, metrics.RandomID, metrics, result)
 		finishReading := false
 		switch result {
 		case enums.ParseResultSuccess:
-			finishReading = buf.RemoveReadElements()
+			finishReading = buf.RemoveReadElements(false)
 		case enums.ParseResultSkipPackage:
 			finishReading = buf.SkipCurrentElement()
+			log.Debugf("skip current element, data id: %d, buf: %p, connection ID: %d, random ID: %d",
+				buf.Position().DataID(), buf, metrics.ConnectionID, metrics.RandomID)
 		}
 
 		if finishReading {
@@ -103,32 +136,38 @@ func (p *HTTP1Protocol) Analyze(metrics ProtocolMetrics, buf *buffer.Buffer, _ *
 	return nil
 }
 
-func (p *HTTP1Protocol) handleRequest(metrics ProtocolMetrics, buf *buffer.Buffer) (enums.ParseResult, error) {
-	req, result, err := reader.ReadRequest(buf, true)
+func (p *HTTP1Protocol) ForProtocol() enums.ConnectionProtocol {
+	return enums.ConnectionProtocolHTTP
+}
+
+func (p *HTTP1Protocol) handleRequest(metrics *HTTP1Metrics, buf *buffer.Buffer) (enums.ParseResult, error) {
+	req, result, err := p.reader.ReadRequest(buf, true)
 	if err != nil {
 		return enums.ParseResultSkipPackage, err
 	}
 	if result != enums.ParseResultSuccess {
 		return result, nil
 	}
-	metrics.(*HTTP1Metrics).appendRequestToList(req)
+	metrics.appendRequestToList(req)
 	return result, nil
 }
 
-func (p *HTTP1Protocol) handleResponse(metrics ProtocolMetrics, b *buffer.Buffer) (enums.ParseResult, error) {
-	http1Metrics := metrics.(*HTTP1Metrics)
-	firstRequest := http1Metrics.halfRequests.Front()
-	if firstRequest == nil {
+func (p *HTTP1Protocol) handleResponse(metrics *HTTP1Metrics, connection *PartitionConnection,
+	b *buffer.Buffer) (enums.ParseResult, error) {
+	request := metrics.findMatchesRequest(b.Position().DataID(), b.Position().PrevDataID())
+	if request == nil {
+		log.Debugf("cannot found request for response, skip response, connection ID: %d, random ID: %d, "+
+			"required prev data id: %d, current data id: %d",
+			metrics.ConnectionID, metrics.RandomID, b.Position().PrevDataID(), b.Position().DataID())
 		return enums.ParseResultSkipPackage, nil
 	}
-	request := http1Metrics.halfRequests.Remove(firstRequest).(*reader.Request)
 
 	// parsing response
-	response, result, err := reader.ReadResponse(request, b, true)
+	response, result, err := p.reader.ReadResponse(request, b, true)
 	defer func() {
 		// if parsing response failed, then put the request back to the list
 		if result != enums.ParseResultSuccess {
-			http1Metrics.halfRequests.PushFront(request)
+			metrics.halfRequests.PushFront(request)
 		}
 	}()
 	if err != nil {
@@ -138,46 +177,86 @@ func (p *HTTP1Protocol) handleResponse(metrics ProtocolMetrics, b *buffer.Buffer
 	}
 
 	// getting the request and response, then send to the forwarder
-	p.handleHTTPData(http1Metrics, request, response)
+	if analyzeError := p.analyzer.HandleHTTPData(metrics, connection, request, response); analyzeError != nil {
+		p.appendAnalyzeUnFinished(metrics, request, response)
+	}
 	return enums.ParseResultSuccess, nil
 }
 
-func (p *HTTP1Protocol) handleHTTPData(metrics *HTTP1Metrics, request *reader.Request, response *reader.Response) {
-	detailEvents := make([]*events.SocketDetailEvent, 0)
-	detailEvents = appendSocketDetailsFromBuffer(detailEvents, request.HeaderBuffer())
-	detailEvents = appendSocketDetailsFromBuffer(detailEvents, request.BodyBuffer())
-	detailEvents = appendSocketDetailsFromBuffer(detailEvents, response.HeaderBuffer())
-	detailEvents = appendSocketDetailsFromBuffer(detailEvents, response.BodyBuffer())
+func (p *HTTP1Protocol) appendAnalyzeUnFinished(metrics *HTTP1Metrics, request *reader.Request, response *reader.Response) {
+	metrics.analyzeUnFinished.PushBack(&HTTP1AnalyzeUnFinished{
+		request:    request,
+		response:   response,
+		retryCount: 0,
+	})
+}
 
-	if len(detailEvents) == 0 {
-		http1Log.Warnf("cannot found any detail events for HTTP/1.x protocol, data id: %d-%d",
-			request.MinDataID(), response.BodyBuffer().LastSocketBuffer().DataID())
-		return
+func (p *HTTP1Protocol) handleUnFinishedEvents(m *HTTP1Metrics, connection *PartitionConnection) {
+	for element := m.analyzeUnFinished.Front(); element != nil; {
+		unFinished := element.Value.(*HTTP1AnalyzeUnFinished)
+		err := p.analyzer.HandleHTTPData(m, connection, unFinished.request, unFinished.response)
+		if err != nil {
+			unFinished.retryCount++
+			if unFinished.retryCount < http1AnalyzeMaxRetryCount {
+				element = element.Next()
+				continue
+			}
+			http1Log.Warnf("failed to analyze HTTP1 request and response, connection ID: %d, random ID: %d, "+
+				"retry count: %d, error: %v", m.ConnectionID, m.RandomID, unFinished.retryCount, err)
+		}
+		next := element.Next()
+		m.analyzeUnFinished.Remove(element)
+		element = next
 	}
-	http1Log.Debugf("found fully HTTP1 request and response, contains %d detail events , connection ID: %d, random ID: %d",
-		len(detailEvents), metrics.connectionID, metrics.randomID)
+}
+
+func (p *HTTP1Protocol) HandleHTTPData(metrics *HTTP1Metrics, _ *PartitionConnection,
+	request *reader.Request, response *reader.Response) error {
+	details := make([]events.SocketDetail, 0)
+	var allInclude = true
+	var idRange *buffer.DataIDRange
+	details, idRange, allInclude = AppendSocketDetailsFromBuffer(details, request.HeaderBuffer(), idRange, allInclude)
+	details, idRange, allInclude = AppendSocketDetailsFromBuffer(details, request.BodyBuffer(), idRange, allInclude)
+	details, idRange, allInclude = AppendSocketDetailsFromBuffer(details, response.HeaderBuffer(), idRange, allInclude)
+	details, idRange, allInclude = AppendSocketDetailsFromBuffer(details, response.BodyBuffer(), idRange, allInclude)
+
+	if !allInclude {
+		return fmt.Errorf("cannot found full detail events for HTTP/1.x protocol, "+
+			"data id: %d-%d, current details count: %d",
+			idRange.From, idRange.To, len(details))
+	}
+
+	http1Log.Debugf("found fully HTTP1 request and response, contains %d detail events, "+
+		"connection ID: %d, random ID: %d, data range: %d-%d(%t)",
+		len(details), metrics.ConnectionID, metrics.RandomID, idRange.From, idRange.To, idRange.IsToBufferReadFinished)
 	originalRequest := request.Original()
 	originalResponse := response.Original()
+	// delete details(each request or response is fine because it's will delete the original buffer)
+	idRange.DeleteDetails(request.HeaderBuffer())
 
 	defer func() {
-		p.closeStream(originalRequest.Body)
-		p.closeStream(originalResponse.Body)
+		p.CloseStream(originalRequest.Body)
+		p.CloseStream(originalResponse.Body)
 	}()
-	forwarder.SendTransferProtocolEvent(p.ctx, detailEvents, &v3.AccessLogProtocolLogs{
+	host := request.Headers().Get("Host")
+	if host == "" && originalRequest.URL != nil {
+		host = originalRequest.URL.Host
+	}
+	forwarder.SendTransferProtocolEvent(p.ctx, common.NewProtocolLogEvent(details, &v3.AccessLogProtocolLogs{
 		Protocol: &v3.AccessLogProtocolLogs_Http{
 			Http: &v3.AccessLogHTTPProtocol{
-				StartTime: forwarder.BuildOffsetTimestamp(detailEvents[0].StartTime),
-				EndTime:   forwarder.BuildOffsetTimestamp(detailEvents[len(detailEvents)-1].EndTime),
+				StartTime: forwarder.BuildOffsetTimestamp(details[0].GetStartTime()),
+				EndTime:   forwarder.BuildOffsetTimestamp(details[len(details)-1].GetEndTime()),
 				Version:   v3.AccessLogHTTPProtocolVersion_HTTP1,
 				Request: &v3.AccessLogHTTPProtocolRequest{
-					Method:             transformHTTPMethod(originalRequest.Method),
+					Method:             TransformHTTPMethod(originalRequest.Method),
 					Path:               originalRequest.URL.Path,
 					SizeOfHeadersBytes: uint64(request.HeaderBuffer().DataSize()),
 					SizeOfBodyBytes:    uint64(request.BodyBuffer().DataSize()),
-
-					Trace: analyzeTraceInfo(func(key string) string {
+					Trace: AnalyzeTraceInfo(func(key string) string {
 						return originalRequest.Header.Get(key)
 					}, http1Log),
+					Host: host,
 				},
 				Response: &v3.AccessLogHTTPProtocolResponse{
 					StatusCode:         int32(originalResponse.StatusCode),
@@ -186,38 +265,17 @@ func (p *HTTP1Protocol) handleHTTPData(metrics *HTTP1Metrics, request *reader.Re
 				},
 			},
 		},
-	})
+	}))
+	return nil
 }
 
-func (p *HTTP1Protocol) closeStream(ioReader io.Closer) {
+func (p *HTTP1Protocol) OnProtocolBreak(*HTTP1Metrics, *PartitionConnection) {
+}
+
+func (p *HTTP1Protocol) CloseStream(ioReader io.Closer) {
 	if ioReader != nil {
 		_ = ioReader.Close()
 	}
-}
-
-func transformHTTPMethod(method string) v3.AccessLogHTTPProtocolRequestMethod {
-	switch method {
-	case "GET":
-		return v3.AccessLogHTTPProtocolRequestMethod_Get
-	case "POST":
-		return v3.AccessLogHTTPProtocolRequestMethod_Post
-	case "PUT":
-		return v3.AccessLogHTTPProtocolRequestMethod_Put
-	case "DELETE":
-		return v3.AccessLogHTTPProtocolRequestMethod_Delete
-	case "HEAD":
-		return v3.AccessLogHTTPProtocolRequestMethod_Head
-	case "OPTIONS":
-		return v3.AccessLogHTTPProtocolRequestMethod_Options
-	case "TRACE":
-		return v3.AccessLogHTTPProtocolRequestMethod_Trace
-	case "CONNECT":
-		return v3.AccessLogHTTPProtocolRequestMethod_Connect
-	case "PATCH":
-		return v3.AccessLogHTTPProtocolRequestMethod_Patch
-	}
-	http1Log.Warnf("unknown http method: %s", method)
-	return v3.AccessLogHTTPProtocolRequestMethod_Get
 }
 
 func (m *HTTP1Metrics) appendRequestToList(req *reader.Request) {
@@ -241,4 +299,17 @@ func (m *HTTP1Metrics) appendRequestToList(req *reader.Request) {
 	if !beenAdded {
 		m.halfRequests.PushBack(req)
 	}
+}
+
+func (m *HTTP1Metrics) findMatchesRequest(currentDataID, prevDataID uint64) *reader.Request {
+	for element := m.halfRequests.Front(); element != nil; element = element.Next() {
+		req := element.Value.(*reader.Request)
+		// if the tail data id of request is equals to the prev data id of response
+		// or tail request data id+1==first response data id, then return the request
+		if uint64(req.MaxDataID()) == prevDataID || uint64(req.MaxDataID()+1) == currentDataID {
+			m.halfRequests.Remove(element)
+			return req
+		}
+	}
+	return nil
 }

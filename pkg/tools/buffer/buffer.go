@@ -20,19 +20,38 @@ package buffer
 import (
 	"container/list"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"time"
 
+	"github.com/sirupsen/logrus"
+
+	"github.com/apache/skywalking-rover/pkg/logger"
 	"github.com/apache/skywalking-rover/pkg/tools/enums"
 	"github.com/apache/skywalking-rover/pkg/tools/host"
 )
 
 var (
 	ErrNotComplete = errors.New("socket: not complete event")
+	emptyList      = list.New()
+
+	log = logger.GetLogger("tools", "buffer")
+
+	PooledBuffer = sync.Pool{
+		New: func() any {
+			return &[1024]byte{}
+		},
+	}
 )
 
+func BorrowNewBuffer() *[1024]byte {
+	return PooledBuffer.Get().(*[1024]byte)
+}
+
 type SocketDataBuffer interface {
+	// Protocol of the buffer
+	Protocol() enums.ConnectionProtocol
 	// GenerateConnectionID for identity the buffer belong which connection
 	GenerateConnectionID() string
 	// BufferData of the buffer
@@ -47,6 +66,8 @@ type SocketDataBuffer interface {
 	BufferLen() int
 	// DataID data id of the buffer
 	DataID() uint64
+	// PrevDataID the previous data id of the buffer
+	PrevDataID() uint64
 	// DataSequence the data sequence under same data id
 	DataSequence() int
 	// IsStart this buffer is start of the same data id
@@ -60,17 +81,35 @@ type SocketDataBuffer interface {
 	StartTime() uint64
 	// EndTime the data end timestamp
 	EndTime() uint64
+
+	ReleaseBuffer() *[1024]byte
 }
 
 type SocketDataDetail interface {
 	// DataID data id of the buffer
 	DataID() uint64
+	// Time (BPF) of the detail event
+	Time() uint64
+}
+
+type DataIDRange struct {
+	From                   uint64
+	To                     uint64
+	IsToBufferReadFinished bool
+}
+
+func (i *DataIDRange) String() string {
+	return fmt.Sprintf("from: %d, to: %d, isToBufferReadFinished: %t", i.From, i.To, i.IsToBufferReadFinished)
 }
 
 type Buffer struct {
 	dataEvents   *list.List
 	detailEvents *list.List
 	validated    bool // the events list is validated or not
+
+	// shouldResetPosition means the buffer have new buffer appended into the buffer
+	// so the position should reset to the head, and re-read the buffer
+	shouldResetPosition bool
 
 	eventLocker sync.RWMutex
 
@@ -80,12 +119,23 @@ type Buffer struct {
 	// record the latest expired data id in connection for expire the older socket detail
 	// because the older socket detail may not be received in buffer
 	latestExpiredDataID uint64
+
+	// originalBuffer record this buffer is from Buffer.Slice or CombineSlices
+	// if it's not empty, then when getting the details should query from originalBuffer
+	// Because the BPF Queue is unsorted and can be delayed, so the details should query by real buffer
+	originalBuffer *Buffer
+	// endPosition record the end position of the originalBuffer
+	endPosition *Position
 }
 
 type SocketDataEventLimited struct {
 	SocketDataBuffer
 	From int
 	Size int
+}
+
+func (s *SocketDataEventLimited) Protocol() enums.ConnectionProtocol {
+	return s.SocketDataBuffer.Protocol()
 }
 
 func (s *SocketDataEventLimited) BufferData() []byte {
@@ -98,6 +148,48 @@ func (s *SocketDataEventLimited) BufferLen() int {
 
 func (s *SocketDataEventLimited) BufferStartPosition() int {
 	return s.From
+}
+
+func (i *DataIDRange) IsIncludeAllDetails(l *list.List) bool {
+	if l.Len() == 0 {
+		return false
+	}
+	for e := l.Front(); e != nil; e = e.Next() {
+		if e.Value.(SocketDataDetail).DataID() < i.From || e.Value.(SocketDataDetail).DataID() > i.To {
+			return false
+		}
+	}
+	return true
+}
+
+func (i *DataIDRange) Append(other *DataIDRange) *DataIDRange {
+	if other.From < i.From {
+		i.From = other.From
+	}
+	if other.To > i.To {
+		i.To = other.To
+	}
+	i.IsToBufferReadFinished = other.IsToBufferReadFinished
+	return i
+}
+
+func (i *DataIDRange) DeleteDetails(buf *Buffer) {
+	if buf.originalBuffer != nil {
+		i.DeleteDetails(buf.originalBuffer)
+	}
+	for e := buf.detailEvents.Front(); e != nil; {
+		next := e.Next()
+		dataID := e.Value.(SocketDataDetail).DataID()
+		if dataID >= i.From && dataID <= i.To {
+			if !i.IsToBufferReadFinished && dataID == i.To {
+				break
+			}
+			buf.detailEvents.Remove(e)
+			log.Debugf("delete detail event from buffer, data id: %d, ref: %p, range: %d-%d(%t)",
+				dataID, buf, i.From, i.To, i.IsToBufferReadFinished)
+		}
+		e = next
+	}
 }
 
 type Position struct {
@@ -113,6 +205,10 @@ func (p *Position) Clone() *Position {
 
 func (p *Position) DataID() uint64 {
 	return p.element.Value.(SocketDataBuffer).DataID()
+}
+
+func (p *Position) PrevDataID() uint64 {
+	return p.element.Value.(SocketDataBuffer).PrevDataID()
 }
 
 func (p *Position) Seq() int {
@@ -137,6 +233,26 @@ func (r *Buffer) FindFirstDataBuffer(dataID uint64) SocketDataBuffer {
 	return nil
 }
 
+func (r *Buffer) BuildTotalDataIDRange() *DataIDRange {
+	if r.dataEvents.Len() == 0 {
+		return nil
+	}
+	var toIndex uint64
+	var isToBufferReadFinished bool
+	if r.endPosition != nil {
+		toIndex = r.endPosition.DataID()
+		isToBufferReadFinished = r.endPosition.bufIndex == r.endPosition.element.Value.(SocketDataBuffer).BufferLen()
+	} else {
+		toIndex = r.current.DataID()
+		isToBufferReadFinished = r.current.bufIndex == r.current.element.Value.(SocketDataBuffer).BufferLen()
+	}
+	return &DataIDRange{
+		From:                   r.head.DataID(),
+		To:                     toIndex,
+		IsToBufferReadFinished: isToBufferReadFinished,
+	}
+}
+
 func (r *Buffer) Position() *Position {
 	return r.current.Clone()
 }
@@ -149,54 +265,30 @@ func (r *Buffer) Clean() {
 	r.detailEvents = list.New()
 	r.head = nil
 	r.current = nil
+	r.endPosition = nil
 }
 
+// nolint
 func (r *Buffer) Slice(validated bool, start, end *Position) *Buffer {
 	dataEvents := list.New()
-	detailEvents := list.New()
-	var firstDetailElement *list.Element
 	for nextElement := start.element; nextElement != end.element; nextElement = nextElement.Next() {
-		if nextElement == nil {
+		if nextElement == nil || nextElement.Value == nil {
 			break
 		}
-		// found first matches detail event
-		if detailEvents.Len() == 0 || firstDetailElement == nil {
-			for e := r.detailEvents.Front(); e != nil; e = e.Next() {
-				if e.Value.(SocketDataDetail).DataID() >= nextElement.Value.(SocketDataBuffer).DataID() {
-					detailEvents.PushBack(e.Value)
-					firstDetailElement = e
-					break
-				}
-			}
-		}
-		dataEvents.PushBack(nextElement.Value)
+		currentBuffer := nextElement.Value.(SocketDataBuffer)
+		dataEvents.PushBack(currentBuffer)
 	}
 	lastBuffer := end.element.Value.(SocketDataBuffer)
 	dataEvents.PushBack(&SocketDataEventLimited{SocketDataBuffer: lastBuffer, Size: end.bufIndex})
 
-	// if the first detail element been found, append the details until the last buffer data id
-	if firstDetailElement == nil {
-		for e := r.detailEvents.Front(); e != nil; e = e.Next() {
-			if e.Value.(SocketDataDetail).DataID() == lastBuffer.DataID() {
-				detailEvents.PushBack(e.Value)
-				break
-			}
-		}
-	} else if firstDetailElement != nil && firstDetailElement.Value.(SocketDataDetail).DataID() != lastBuffer.DataID() {
-		for tmp := firstDetailElement.Next(); tmp != nil; tmp = tmp.Next() {
-			if tmp.Value.(SocketDataDetail).DataID() > lastBuffer.DataID() {
-				break
-			}
-			detailEvents.PushBack(tmp.Value)
-		}
-	}
-
 	return &Buffer{
-		dataEvents:   dataEvents,
-		detailEvents: detailEvents,
-		validated:    validated,
-		head:         &Position{element: dataEvents.Front(), bufIndex: start.bufIndex},
-		current:      &Position{element: dataEvents.Front(), bufIndex: start.bufIndex},
+		dataEvents:     dataEvents,
+		detailEvents:   emptyList,
+		validated:      validated,
+		head:           &Position{element: dataEvents.Front(), bufIndex: start.bufIndex},
+		current:        &Position{element: dataEvents.Front(), bufIndex: start.bufIndex},
+		originalBuffer: r,
+		endPosition:    end,
 	}
 }
 
@@ -213,7 +305,39 @@ func (r *Buffer) Len() int {
 	return result
 }
 
-func (r *Buffer) Details() *list.List {
+func (r *Buffer) BuildDetails() *list.List {
+	// if the original buffer is not empty, then query the details from original buffer
+	if r.originalBuffer != nil {
+		events := list.New()
+		fromDataID := r.head.DataID()
+		var endDataID uint64
+		if r.endPosition != nil {
+			endDataID = r.endPosition.DataID()
+		} else {
+			endDataID = r.current.DataID()
+		}
+
+		for e := r.originalBuffer.detailEvents.Front(); e != nil; e = e.Next() {
+			if e.Value == nil {
+				continue
+			}
+			if e.Value.(SocketDataDetail).DataID() >= fromDataID && e.Value.(SocketDataDetail).DataID() <= endDataID {
+				events.PushBack(e.Value)
+			}
+		}
+		if events.Len() == 0 && log.Enable(logrus.DebugLevel) {
+			dataIDList := make([]uint64, 0)
+			for e := r.originalBuffer.detailEvents.Front(); e != nil; e = e.Next() {
+				if e.Value != nil {
+					dataIDList = append(dataIDList, e.Value.(SocketDataDetail).DataID())
+				}
+			}
+			log.Infof("cannot found details from original buffer, from data id: %d, end data id: %d, "+
+				"ref: %p, existing details data id list: %v", fromDataID, endDataID, r.originalBuffer, dataIDList)
+		}
+
+		return events
+	}
 	return r.detailEvents
 }
 
@@ -246,22 +370,36 @@ func (r *Buffer) DataSize() int64 {
 }
 
 func (r *Buffer) FirstSocketBuffer() SocketDataBuffer {
-	if r.dataEvents == nil || r.dataEvents.Len() == 0 {
+	if r == nil || r.dataEvents == nil || r.dataEvents.Len() == 0 {
 		return nil
 	}
 	return r.dataEvents.Front().Value.(SocketDataBuffer)
 }
 
 func (r *Buffer) LastSocketBuffer() SocketDataBuffer {
-	if r.dataEvents.Len() == 0 {
+	if r == nil || r.dataEvents == nil || r.dataEvents.Len() == 0 {
 		return nil
 	}
 	return r.dataEvents.Back().Value.(SocketDataBuffer)
 }
 
+func (r *Buffer) TotalBuffer() []SocketDataBuffer {
+	if r == nil || r.dataEvents == nil || r.dataEvents.Len() == 0 {
+		return nil
+	}
+	result := make([]SocketDataBuffer, 0, r.dataEvents.Len())
+	for e := r.dataEvents.Front(); e != nil; e = e.Next() {
+		if e.Value == nil {
+			continue
+		}
+		result = append(result, e.Value.(SocketDataBuffer))
+	}
+	return result
+}
+
 // DetectNotSendingLastPosition detect the buffer contains not sending data: the BPF limited socket data count
 func (r *Buffer) DetectNotSendingLastPosition() *Position {
-	if r.dataEvents.Len() == 0 {
+	if r == nil || r.dataEvents.Len() == 0 {
 		return nil
 	}
 
@@ -275,7 +413,7 @@ func (r *Buffer) DetectNotSendingLastPosition() *Position {
 	return nil
 }
 
-func CombineSlices(validated bool, buffers ...*Buffer) *Buffer {
+func CombineSlices(validated bool, originalBuffer *Buffer, buffers ...*Buffer) *Buffer {
 	if len(buffers) == 0 {
 		return nil
 	}
@@ -283,9 +421,8 @@ func CombineSlices(validated bool, buffers ...*Buffer) *Buffer {
 		return buffers[0]
 	}
 	dataEvents := list.New()
-	detailEvents := list.New()
 	for _, b := range buffers {
-		if b == nil {
+		if b == nil || b.head == nil {
 			continue
 		}
 		if b.head.bufIndex > 0 {
@@ -298,15 +435,29 @@ func CombineSlices(validated bool, buffers ...*Buffer) *Buffer {
 		} else {
 			dataEvents.PushBackList(b.dataEvents)
 		}
-		detailEvents.PushBackList(b.detailEvents)
 	}
 
+	var endPosition *Position
+	for i := len(buffers) - 1; i >= 0; i-- {
+		if buffers[i] == nil {
+			continue
+		}
+		if buffers[i].endPosition != nil {
+			endPosition = buffers[i].endPosition
+			break
+		} else if buffers[i].Position() != nil {
+			endPosition = buffers[i].Position()
+			break
+		}
+	}
 	return &Buffer{
-		dataEvents:   dataEvents,
-		detailEvents: detailEvents,
-		validated:    validated,
-		head:         &Position{element: dataEvents.Front(), bufIndex: 0},
-		current:      &Position{element: dataEvents.Front(), bufIndex: 0},
+		dataEvents:     dataEvents,
+		detailEvents:   emptyList, // for the combined buffer, the details list should be queried from original buffer
+		validated:      validated,
+		head:           &Position{element: dataEvents.Front(), bufIndex: 0},
+		current:        &Position{element: dataEvents.Front(), bufIndex: 0},
+		originalBuffer: originalBuffer,
+		endPosition:    endPosition,
 	}
 }
 
@@ -484,6 +635,12 @@ func (r *Buffer) PrepareForReading() bool {
 	if r.dataEvents.Len() == 0 {
 		return false
 	}
+	// if the buffer should reset, then reset the position and cannot be read from current position
+	if r.shouldResetPosition {
+		r.ResetForLoopReading()
+		r.shouldResetPosition = false
+		return r.PrepareForReading()
+	}
 	if r.head == nil || r.head.element == nil {
 		// read in the first element
 		r.eventLocker.RLock()
@@ -499,12 +656,12 @@ func (r *Buffer) PrepareForReading() bool {
 }
 
 // nolint
-func (r *Buffer) RemoveReadElements() bool {
+func (r *Buffer) RemoveReadElements(includeDetails bool) bool {
 	r.eventLocker.Lock()
 	defer r.eventLocker.Unlock()
 
 	// delete until the last data id
-	if r.head.element != nil && r.current.element != nil {
+	if includeDetails && r.head.element != nil && r.current.element != nil {
 		firstDataID := r.head.element.Value.(SocketDataBuffer).DataID()
 		currentBuffer := r.current.element.Value.(SocketDataBuffer)
 		lastDataID := currentBuffer.DataID()
@@ -525,6 +682,7 @@ func (r *Buffer) RemoveReadElements() bool {
 			if startDelete {
 				tmp := e.Next()
 				r.detailEvents.Remove(e)
+				log.Debugf("delete detail event from readed buffer, data id: %d, ref: %p", event.DataID(), r)
 				e = tmp
 			} else {
 				e = e.Next()
@@ -571,6 +729,11 @@ func (r *Buffer) removeElement0(element *list.Element) *list.Element {
 	}
 	result := element.Next()
 	r.dataEvents.Remove(element)
+	if element.Value != nil {
+		if b, ok := element.Value.(SocketDataBuffer); ok && b != nil {
+			PooledBuffer.Put(b.ReleaseBuffer())
+		}
+	}
 	return result
 }
 
@@ -582,13 +745,20 @@ func (r *Buffer) AppendDetailEvent(event SocketDataDetail) {
 		r.detailEvents.PushFront(event)
 		return
 	}
+	if r.detailEvents.Back().Value == nil {
+		r.detailEvents.PushFront(event)
+		return
+	}
 	if r.detailEvents.Back().Value.(SocketDataDetail).DataID() < event.DataID() {
 		r.detailEvents.PushBack(event)
 		return
 	}
 	beenAdded := false
 	for element := r.detailEvents.Front(); element != nil; element = element.Next() {
-		existEvent := element.Value.(SocketDataDetail)
+		existEvent, ok := element.Value.(SocketDataDetail)
+		if !ok {
+			continue
+		}
 		if existEvent.DataID() > event.DataID() {
 			// data id needs order
 			beenAdded = true
@@ -608,8 +778,16 @@ func (r *Buffer) AppendDataEvent(event SocketDataBuffer) {
 	r.eventLocker.Lock()
 	defer r.eventLocker.Unlock()
 
+	defer func() {
+		// if the current position is not nil and the current reading data id is bigger than the event data id
+		if r.current != nil && r.current.DataID() > event.DataID() {
+			r.shouldResetPosition = true
+		}
+	}()
+
 	if r.dataEvents.Len() == 0 {
 		r.dataEvents.PushFront(event)
+		r.shouldResetPosition = true
 		return
 	}
 	if r.dataEvents.Back().Value.(SocketDataBuffer).DataID() < event.DataID() {
@@ -643,10 +821,14 @@ func (r *Buffer) DeleteExpireEvents(expireDuration time.Duration) int {
 	expireTime := time.Now().Add(-expireDuration)
 	// data event queue
 	count := r.deleteEventsWithJudgement(r.dataEvents, func(element *list.Element) bool {
+		if element.Value == nil {
+			return true
+		}
 		buffer := element.Value.(SocketDataBuffer)
 		startTime := host.Time(buffer.StartTime())
 		if expireTime.After(startTime) {
 			r.latestExpiredDataID = buffer.DataID()
+			PooledBuffer.Put(buffer.ReleaseBuffer())
 			return true
 		}
 		return false
@@ -654,23 +836,27 @@ func (r *Buffer) DeleteExpireEvents(expireDuration time.Duration) int {
 
 	// detail event queue
 	count += r.deleteEventsWithJudgement(r.detailEvents, func(element *list.Element) bool {
-		return r.latestExpiredDataID > 0 && element.Value.(SocketDataDetail).DataID() <= r.latestExpiredDataID
+		detail, ok := element.Value.(SocketDataDetail)
+		if !ok {
+			return true
+		}
+		isDelete := r.latestExpiredDataID > 0 && detail.DataID() <= r.latestExpiredDataID ||
+			(detail.Time() > 0 && expireTime.After(host.Time(detail.Time())))
+		if isDelete {
+			log.Debugf("delete expired detail event, data id: %d, buf: %p", detail.DataID(), r)
+		}
+		return isDelete
 	})
 	return count
 }
 
 func (r *Buffer) DataLength() int {
+	r.eventLocker.RLock()
+	defer r.eventLocker.RUnlock()
 	if r.dataEvents == nil {
 		return 0
 	}
 	return r.dataEvents.Len()
-}
-
-func (r *Buffer) DetailLength() int {
-	if r.detailEvents == nil {
-		return 0
-	}
-	return r.detailEvents.Len()
 }
 
 func (r *Buffer) deleteEventsWithJudgement(l *list.List, checker func(element *list.Element) bool) int {

@@ -18,9 +18,9 @@
 package common
 
 import (
+	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -34,7 +34,9 @@ import (
 	"github.com/apache/skywalking-rover/pkg/process/finders/kubernetes"
 	"github.com/apache/skywalking-rover/pkg/tools"
 	"github.com/apache/skywalking-rover/pkg/tools/enums"
+	"github.com/apache/skywalking-rover/pkg/tools/host"
 	"github.com/apache/skywalking-rover/pkg/tools/ip"
+	"github.com/apache/skywalking-rover/pkg/tools/path"
 
 	"github.com/cilium/ebpf"
 
@@ -46,20 +48,15 @@ import (
 	v3 "skywalking.apache.org/repo/goapi/collect/ebpf/accesslog/v3"
 )
 
-// only using to match the remote IP address
-const localAddressPairCacheTime = time.Second * 15
-
-type addressProcessType int
-
 const (
-	addressProcessTypeUnknown addressProcessType = iota
-	addressProcessTypeLocal
-	addressProcessTypeKubernetes
-)
+	// clean the active connection in BPF interval
+	cleanActiveConnectionInterval = time.Second * 20
 
-const (
-	strLocal  = "local"
-	strRemote = "remote"
+	// in case the reading the data from BPF queue is disordered, so add a delay time to delete the connection information
+	connectionDeleteDelayTime = time.Second * 20
+
+	// the connection check exist time
+	connectionCheckExistTime = time.Second * 30
 )
 
 type ConnectEventWithSocket struct {
@@ -69,13 +66,16 @@ type ConnectEventWithSocket struct {
 
 type CloseEventWithNotify struct {
 	*events.SocketCloseEvent
-	allProcessorFinished bool
 }
 
 type ConnectionProcessFinishCallback func()
 
 type ConnectionProcessor interface {
-	OnConnectionClose(event *events.SocketCloseEvent, callback ConnectionProcessFinishCallback)
+}
+
+type FlusherListener interface {
+	// ReadyToFlushConnection notify which connection ready to flush
+	ReadyToFlushConnection(connection *ConnectionInfo, getConnectionFromEvent events.Event)
 }
 
 type ProcessListener interface {
@@ -87,10 +87,6 @@ type ConnectionManager struct {
 	moduleMgr   *module.Manager
 	processOP   process.Operator
 	connections cmap.ConcurrentMap
-	// addressWithPid cache all local ip+port and pid mapping for match the process on the same host
-	// such as service mesh(process with envoy)
-	addressWithPid   *cache.Expiring
-	localPortWithPid *cache.Expiring // in some case, we can only get the 127.0.0.1 from server side, so we only cache the port for this
 	// localIPWithPid cache all local monitoring process bind IP address
 	// for checking the remote address is local or not
 	localIPWithPid map[string]int32
@@ -101,14 +97,16 @@ type ConnectionManager struct {
 	processMonitorMap   *ebpf.Map
 	activeConnectionMap *ebpf.Map
 
-	excludeNamespaces map[string]bool
-	excludeClusters   map[string]bool
+	monitorFilter MonitorFilter
 
 	processors       []ConnectionProcessor
 	processListeners []ProcessListener
 
-	// connection already close but the connection (protocols)log not build finished
-	allUnfinishedConnections map[string]*bool
+	flushListeners []FlusherListener
+
+	connectTracker *ip.ConnTrack
+
+	connectionProtocolBreakMap *cache.Expiring
 }
 
 func (c *ConnectionManager) RegisterProcessor(processor ConnectionProcessor) {
@@ -119,46 +117,95 @@ func (c *ConnectionManager) AddProcessListener(listener ProcessListener) {
 	c.processListeners = append(c.processListeners, listener)
 }
 
-type addressInfo struct {
-	pid uint32
+func (c *ConnectionManager) RegisterNewFlushListener(listener FlusherListener) {
+	c.flushListeners = append(c.flushListeners, listener)
 }
 
 type ConnectionInfo struct {
-	ConnectionID  uint64
-	RandomID      uint64
-	RPCConnection *v3.AccessLogConnection
-	MarkDeletable bool
-	PID           uint32
+	ConnectionID       uint64
+	RandomID           uint64
+	RPCConnection      *v3.AccessLogConnection
+	MarkDeletable      bool
+	PID                uint32
+	Socket             *ip.SocketPair
+	LastCheckExistTime time.Time
+	DeleteAfter        *time.Time
+	ProtocolBreak      bool
 }
 
-func NewConnectionManager(config *Config, moduleMgr *module.Manager, bpfLoader *bpf.Loader) *ConnectionManager {
-	excludeNamespaces := make(map[string]bool)
-	for _, ns := range strings.Split(config.ExcludeNamespaces, ",") {
-		excludeNamespaces[ns] = true
-	}
-	excludeClusters := make(map[string]bool)
-	for _, cluster := range strings.Split(config.ExcludeClusters, ",") {
-		excludeClusters[cluster] = true
+func NewConnectionManager(_ *Config, moduleMgr *module.Manager, bpfLoader *bpf.Loader, filter MonitorFilter) *ConnectionManager {
+	track, err := ip.NewConnTrack()
+	if err != nil {
+		log.Warnf("cannot create the connection tracker, %v", err)
 	}
 	mgr := &ConnectionManager{
-		moduleMgr:                moduleMgr,
-		processOP:                moduleMgr.FindModule(process.ModuleName).(process.Operator),
-		connections:              cmap.New(),
-		addressWithPid:           cache.NewExpiring(),
-		localPortWithPid:         cache.NewExpiring(),
-		localIPWithPid:           make(map[string]int32),
-		monitoringProcesses:      make(map[int32][]api.ProcessInterface),
-		processMonitorMap:        bpfLoader.ProcessMonitorControl,
-		activeConnectionMap:      bpfLoader.ActiveConnectionMap,
-		allUnfinishedConnections: make(map[string]*bool),
-		excludeNamespaces:        excludeNamespaces,
-		excludeClusters:          excludeClusters,
+		moduleMgr:                  moduleMgr,
+		processOP:                  moduleMgr.FindModule(process.ModuleName).(process.Operator),
+		connections:                cmap.New(),
+		localIPWithPid:             make(map[string]int32),
+		monitoringProcesses:        make(map[int32][]api.ProcessInterface),
+		processMonitorMap:          bpfLoader.ProcessMonitorControl,
+		activeConnectionMap:        bpfLoader.ActiveConnectionMap,
+		monitorFilter:              filter,
+		flushListeners:             make([]FlusherListener, 0),
+		connectTracker:             track,
+		connectionProtocolBreakMap: cache.NewExpiring(),
 	}
 	return mgr
 }
 
-func (c *ConnectionManager) Start() {
+func (c *ConnectionManager) Start(ctx context.Context, accessLogContext *AccessLogContext) {
 	c.processOP.AddListener(c)
+
+	// starting to clean up the un-active connection in BPF
+	go func() {
+		ticker := time.NewTicker(cleanActiveConnectionInterval)
+		for {
+			select {
+			case <-ticker.C:
+				activeConnections := c.activeConnectionMap.Iterate()
+				var conID uint64
+				var activateConn ActiveConnection
+				for activeConnections.Next(&conID, &activateConn) {
+					// if the connection is existed, then check the next one
+					pid, fd := events.ParseConnectionID(conID)
+					if c.checkProcessFDExist(pid, fd) {
+						continue
+					}
+
+					// if the connection is not existed, then delete it
+					if err := c.activeConnectionMap.Delete(conID); err != nil {
+						if !errors.Is(err, ebpf.ErrKeyNotExist) {
+							log.Warnf("failed to delete the active connection, pid: %d, fd: %d, connection ID: %d, random ID: %d, error: %v",
+								pid, fd, conID, activateConn.RandomID, err)
+						}
+						continue
+					}
+					log.Debugf("deleted the active connection as not exist in file system, pid: %d, fd: %d, connection ID: %d, random ID: %d",
+						pid, fd, conID, activateConn.RandomID)
+
+					// building and send the close event
+					wapperedEvent := c.OnConnectionClose(&events.SocketCloseEvent{
+						ConnectionID: conID,
+						RandomID:     activateConn.RandomID,
+						StartTime:    0,
+						EndTime:      0,
+						PID:          activateConn.PID,
+						SocketFD:     activateConn.SocketFD,
+						Success:      0,
+					})
+					accessLogContext.Queue.AppendKernelLog(NewKernelLogEvent(LogTypeClose, wapperedEvent))
+				}
+
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+func (c *ConnectionManager) checkProcessFDExist(pid, fd uint32) bool {
+	return path.Exists(host.GetHostProcInHost(fmt.Sprintf("%d/fd/%d", pid, fd)))
 }
 
 func (c *ConnectionManager) Stop() {
@@ -170,6 +217,10 @@ func (c *ConnectionManager) OnNewProcessExecuting(pid int32) {
 	if !c.processOP.ShouldMonitor(pid) {
 		c.updateMonitorStatusForProcess(pid, false)
 	}
+}
+
+func (c *ConnectionManager) GetExcludeNamespaces() []string {
+	return c.monitorFilter.ExcludeNamespaces()
 }
 
 func (c *ConnectionManager) Find(event events.Event) *ConnectionInfo {
@@ -184,58 +235,46 @@ func (c *ConnectionManager) Find(event events.Event) *ConnectionInfo {
 	if e, socket := getSocketPairFromConnectEvent(event); e != nil && socket != nil {
 		var localAddress, remoteAddress *v3.ConnectionAddress
 		localPID, _ := events.ParseConnectionID(event.GetConnectionID())
-		localAddress = c.buildAddressFromLocalKubernetesProcess(localPID, socket.SrcPort)
+		localAddress = c.buildLocalAddress(localPID, socket.SrcPort, socket)
 		remoteAddress = c.buildRemoteAddress(e, socket)
 		if localAddress == nil || remoteAddress == nil {
 			return nil
 		}
-		connection := c.buildConnection(e, socket, localAddress, remoteAddress)
+		connection := c.buildConnection(e, socket, localAddress, remoteAddress, connectionKey)
 		c.connections.Set(connectionKey, connection)
 		if log.Enable(logrus.DebugLevel) {
 			log.Debugf("building flushing connection, connection ID: %d, randomID: %d, role: %s, local: %s:%d, remote: %s:%d, "+
-				"local address: %s, remote address: %s",
+				"local address: %s, remote address: %s, protocol: %s",
 				e.GetConnectionID(), e.GetRandomID(), socket.Role, socket.SrcIP, socket.SrcPort, socket.DestIP, socket.DestPort,
-				localAddress.String(), remoteAddress.String())
+				localAddress.String(), remoteAddress.String(), connection.RPCConnection.Protocol.String())
 		}
+		c.connectionPostHandle(connection, event)
 		return connection
 	}
 	return nil
 }
 
 func (c *ConnectionManager) buildRemoteAddress(e *events.SocketConnectEvent, socket *ip.SocketPair) *v3.ConnectionAddress {
-	tp := c.isLocalTarget(socket)
-	if tp == addressProcessTypeUnknown {
-		log.Debugf("building the remote address to unknown, connection: %d-%d, role: %s, local: %s:%d, remote: %s:%d",
-			e.GetConnectionID(), e.GetRandomID(), socket.Role, socket.SrcIP, socket.SrcPort, socket.DestIP, socket.DestPort)
-		return c.buildAddressFromRemote(socket.DestIP, socket.DestPort)
+	// if the remote address is local, then no needs to build the address(access log no need to send by communicate with self)
+	if tools.IsLocalHostAddress(socket.DestIP) {
+		return nil
 	}
 
-	var addrInfo *addressInfo
-	var fromType string
-	switch socket.Role {
-	case enums.ConnectionRoleClient:
-		addrInfo = c.getAddressPid(socket.SrcIP, socket.SrcPort, false)
-		fromType = strLocal
-	case enums.ConnectionRoleServer:
-		addrInfo = c.getAddressPid(socket.DestIP, socket.DestPort, true)
-		fromType = strRemote
-	}
-
-	if addrInfo != nil {
-		log.Debugf("building the remote address from %s process, pid: %d, connection: %d-%d, role: %s, local: %s:%d, remote: %s:%d",
-			fromType, addrInfo.pid, e.GetConnectionID(), e.GetRandomID(), socket.Role, socket.SrcIP, socket.SrcPort, socket.DestIP, socket.DestPort)
-		return c.buildAddressFromLocalKubernetesProcess(addrInfo.pid, socket.DestPort)
-	} else if tp == addressProcessTypeKubernetes {
-		if p := c.localIPWithPid[socket.DestIP]; p != 0 {
-			log.Debugf("building the remote address from kubernetes process, connection: %d-%d, role: %s, pid: %d, local: %s:%d, remote: %s:%d",
-				e.GetConnectionID(), e.GetRandomID(), socket.Role, p, socket.SrcIP, socket.SrcPort, socket.DestIP, socket.DestPort)
-			return c.buildAddressFromLocalKubernetesProcess(uint32(p), socket.DestPort)
+	// if the remote connection is need to use conntrack, then update the real peer address
+	if socket.NeedConnTrack {
+		if err := c.connectTracker.UpdateRealPeerAddress(socket); err != nil {
+			log.Debugf("cannot update the real peer address, %v", err)
 		}
 	}
 
-	log.Debugf("cannot found the peer pid for the connection: %d-%d, remote type: %v, role: %s, local: %s:%d, remote: %s:%d",
-		e.GetConnectionID(), e.GetRandomID(), tp, socket.Role, socket.SrcIP, socket.SrcPort, socket.DestIP, socket.DestPort)
-	return nil
+	// found local address with pid
+	if pid, exist := c.localIPWithPid[socket.DestIP]; exist && pid != 0 {
+		return c.buildLocalAddress(uint32(pid), socket.DestPort, socket)
+	}
+
+	log.Debugf("building the remote address to unknown, connection: %d-%d, role: %s, local: %s:%d, remote: %s:%d",
+		e.GetConnectionID(), e.GetRandomID(), socket.Role, socket.SrcIP, socket.SrcPort, socket.DestIP, socket.DestPort)
+	return c.buildAddressFromRemote(socket.DestIP, socket.DestPort)
 }
 
 func (c *ConnectionManager) connectionPostHandle(connection *ConnectionInfo, event events.Event) {
@@ -244,24 +283,47 @@ func (c *ConnectionManager) connectionPostHandle(connection *ConnectionInfo, eve
 	}
 	switch e := event.(type) {
 	case *CloseEventWithNotify:
-		if e.allProcessorFinished {
-			connection.MarkDeletable = true
-		} else {
-			// if not all processor finished, then add into the map
-			c.allUnfinishedConnections[fmt.Sprintf("%d_%d", event.GetConnectionID(), event.GetRandomID())] = &e.allProcessorFinished
+		connection.MarkDeletable = true
+	case events.SocketDetail:
+		tlsMode := connection.RPCConnection.TlsMode
+		protocol := connection.RPCConnection.Protocol
+		if e.GetSSL() == 1 && connection.RPCConnection.TlsMode == v3.AccessLogConnectionTLSMode_Plain {
+			tlsMode = v3.AccessLogConnectionTLSMode_TLS
 		}
-	case *events.SocketDetailEvent:
-		if e.SSL == 1 && connection.RPCConnection.TlsMode == v3.AccessLogConnectionTLSMode_Plain {
-			connection.RPCConnection.TlsMode = v3.AccessLogConnectionTLSMode_TLS
-		}
-		if e.Protocol != enums.ConnectionProtocolUnknown && connection.RPCConnection.Protocol == v3.AccessLogProtocolType_TCP {
-			switch e.Protocol {
+		if !connection.ProtocolBreak && e.GetProtocol() != enums.ConnectionProtocolUnknown &&
+			connection.RPCConnection.Protocol == v3.AccessLogProtocolType_TCP {
+			switch e.GetProtocol() {
 			case enums.ConnectionProtocolHTTP:
-				connection.RPCConnection.Protocol = v3.AccessLogProtocolType_HTTP_1
+				protocol = v3.AccessLogProtocolType_HTTP_1
 			case enums.ConnectionProtocolHTTP2:
-				connection.RPCConnection.Protocol = v3.AccessLogProtocolType_HTTP_2
+				protocol = v3.AccessLogProtocolType_HTTP_2
 			}
 		}
+		if connection.ProtocolBreak && connection.RPCConnection.Protocol != v3.AccessLogProtocolType_TCP {
+			protocol = v3.AccessLogProtocolType_TCP
+		}
+		c.rebuildRPCConnectionWithTLSModeAndProtocol(connection, tlsMode, protocol)
+	}
+
+	// notify all flush listeners the connection is ready to flush
+	for _, flush := range c.flushListeners {
+		flush.ReadyToFlushConnection(connection, event)
+	}
+}
+
+// According to https://github.com/golang/protobuf/issues/1609
+// if the message is modified during marshaling, it may cause the error when send the message to the backend
+// so, we need to clone the message and change it before sending it to the channel
+func (c *ConnectionManager) rebuildRPCConnectionWithTLSModeAndProtocol(connection *ConnectionInfo,
+	tls v3.AccessLogConnectionTLSMode, protocol v3.AccessLogProtocolType) {
+	original := connection.RPCConnection
+	connection.RPCConnection = &v3.AccessLogConnection{
+		Local:      original.Local,
+		Remote:     original.Remote,
+		Role:       original.Role,
+		TlsMode:    tls,
+		Protocol:   protocol,
+		Attachment: original.Attachment,
 	}
 }
 
@@ -271,8 +333,19 @@ func (c *ConnectionManager) ProcessIsMonitor(pid uint32) bool {
 	return len(c.monitoringProcesses[int32(pid)]) > 0
 }
 
+func (c *ConnectionManager) ProcessIsDetectBy(pid uint32, detectType api.ProcessDetectType) bool {
+	c.monitoringProcessLock.RLock()
+	defer c.monitoringProcessLock.RUnlock()
+	for _, p := range c.monitoringProcesses[int32(pid)] {
+		if p.DetectType() == detectType {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *ConnectionManager) buildConnection(event *events.SocketConnectEvent, socket *ip.SocketPair,
-	local, remote *v3.ConnectionAddress) *ConnectionInfo {
+	local, remote *v3.ConnectionAddress, conKey string) *ConnectionInfo {
 	var role v32.DetectPoint
 	switch socket.Role {
 	case enums.ConnectionRoleClient:
@@ -287,23 +360,29 @@ func (c *ConnectionManager) buildConnection(event *events.SocketConnectEvent, so
 		TlsMode:  v3.AccessLogConnectionTLSMode_Plain,
 		Protocol: v3.AccessLogProtocolType_TCP,
 	}
+	val, exist := c.connectionProtocolBreakMap.Get(conKey)
+	protocolBreak := false
+	if exist {
+		protocolBreak = val.(bool)
+		c.connectionProtocolBreakMap.Delete(conKey)
+	}
 	return &ConnectionInfo{
-		ConnectionID:  event.ConID,
-		RandomID:      event.RandomID,
-		RPCConnection: connection,
-		PID:           event.PID,
+		ConnectionID:       event.ConID,
+		RandomID:           event.RandomID,
+		RPCConnection:      connection,
+		PID:                event.PID,
+		Socket:             socket,
+		LastCheckExistTime: time.Now(),
+		ProtocolBreak:      protocolBreak,
 	}
 }
 
-func (c *ConnectionManager) buildAddressFromLocalKubernetesProcess(pid uint32, port uint16) *v3.ConnectionAddress {
+func (c *ConnectionManager) buildLocalAddress(pid uint32, port uint16, socket *ip.SocketPair) *v3.ConnectionAddress {
 	c.monitoringProcessLock.RLock()
 	defer c.monitoringProcessLock.RUnlock()
 	for _, pi := range c.monitoringProcesses[int32(pid)] {
 		if pi.DetectType() == api.Kubernetes {
 			entity := pi.Entity()
-			if cluster, _, found := strings.Cut(entity.ServiceName, "::"); found && c.excludeClusters[cluster] {
-				continue
-			}
 			podContainer := pi.DetectProcess().(*kubernetes.Process).PodContainer()
 			return &v3.ConnectionAddress{
 				Address: &v3.ConnectionAddress_Kubernetes{
@@ -318,7 +397,14 @@ func (c *ConnectionManager) buildAddressFromLocalKubernetesProcess(pid uint32, p
 			}
 		}
 	}
-	return nil
+	return &v3.ConnectionAddress{
+		Address: &v3.ConnectionAddress_Ip{
+			Ip: &v3.IPAddress{
+				Host: socket.SrcIP,
+				Port: int32(port),
+			},
+		},
+	}
 }
 
 func (c *ConnectionManager) buildAddressFromRemote(ipHost string, port uint16) *v3.ConnectionAddress {
@@ -333,90 +419,15 @@ func (c *ConnectionManager) buildAddressFromRemote(ipHost string, port uint16) *
 }
 
 func (c *ConnectionManager) OnConnectionClose(event *events.SocketCloseEvent) *CloseEventWithNotify {
-	result := &CloseEventWithNotify{
-		SocketCloseEvent:     event,
-		allProcessorFinished: false,
+	return &CloseEventWithNotify{
+		SocketCloseEvent: event,
 	}
-	processCount := len(c.processors)
-	for _, l := range c.processors {
-		l.OnConnectionClose(event, func() {
-			processCount--
-			if processCount > 0 {
-				return
-			}
-			result.allProcessorFinished = true
-		})
-	}
-	return result
-}
-
-func (c *ConnectionManager) savingTheAddress(host string, port uint16, localPid bool, pid uint32) {
-	localAddrInfo := &addressInfo{
-		pid: pid,
-	}
-	c.addressWithPid.Set(fmt.Sprintf("%s_%d_%t", host, port, localPid), localAddrInfo, localAddressPairCacheTime)
-	localStr := strRemote
-	if localPid {
-		localStr = strLocal
-	}
-	log.Debugf("saving the %s address with pid cache, address: %s:%d, pid: %d", localStr, host, port, pid)
-}
-
-func (c *ConnectionManager) getAddressPid(host string, port uint16, localPid bool) *addressInfo {
-	addrInfo, ok := c.addressWithPid.Get(fmt.Sprintf("%s_%d_%t", host, port, localPid))
-	if ok && addrInfo != nil {
-		return addrInfo.(*addressInfo)
-	}
-	return nil
-}
-
-func (c *ConnectionManager) OnConnectEvent(event *events.SocketConnectEvent, pair *ip.SocketPair) {
-	// only adding the local ip port when remote is local address
-	switch c.isLocalTarget(pair) {
-	case addressProcessTypeUnknown:
-		log.Debugf("the target address is not local, so no needs to save the cache. "+
-			"address: %s:%d, pid: %d", pair.DestIP, pair.DestPort, event.PID)
-	case addressProcessTypeLocal:
-		switch pair.Role {
-		case enums.ConnectionRoleClient:
-			// if current is client, so the local port should be unique
-			c.savingTheAddress(pair.SrcIP, pair.SrcPort, true, event.PID)
-		case enums.ConnectionRoleServer:
-			// if current is server, so the remote port should be unique
-			c.savingTheAddress(pair.DestIP, pair.DestPort, false, event.PID)
-		case enums.ConnectionRoleUnknown:
-			log.Debugf("the target address local but unknown role, so no needs to save the cache. socket: [%s], pid: %d",
-				pair, event.PID)
-		}
-	case addressProcessTypeKubernetes:
-		switch pair.Role {
-		case enums.ConnectionRoleClient:
-			// if current is client, so the local port should be unique
-			c.savingTheAddress(pair.SrcIP, pair.SrcPort, true, event.PID)
-		case enums.ConnectionRoleServer:
-			// if current is server, so the remote port should be unique
-			c.savingTheAddress(pair.DestIP, pair.DestPort, false, event.PID)
-		case enums.ConnectionRoleUnknown:
-			log.Debugf("the target address kubernetes but unknown role, so no needs to save the cache. socket: [%s], pid: %d",
-				pair, event.PID)
-		}
-	}
-}
-
-func (c *ConnectionManager) isLocalTarget(pair *ip.SocketPair) addressProcessType {
-	destIP := pair.DestIP
-	if tools.IsLocalHostAddress(destIP) {
-		return addressProcessTypeLocal
-	}
-	if _, exist := c.localIPWithPid[destIP]; exist {
-		return addressProcessTypeKubernetes
-	}
-	return addressProcessTypeUnknown
 }
 
 func (c *ConnectionManager) AddNewProcess(pid int32, entities []api.ProcessInterface) {
 	// filtering the namespace
-	if c.shouldExcludeTheProcess(entities) {
+	monitorProcesses := c.shouldMonitorProcesses(entities)
+	if len(monitorProcesses) == 0 {
 		c.RemoveProcess(pid, entities)
 		return
 	}
@@ -425,9 +436,18 @@ func (c *ConnectionManager) AddNewProcess(pid int32, entities []api.ProcessInter
 	defer c.monitoringProcessLock.Unlock()
 
 	// adding monitoring process and IP addresses
-	c.monitoringProcesses[pid] = entities
+	var entity *api.ProcessEntity
+	if len(entities) > 0 {
+		entity = entities[0].Entity()
+	}
+	log.Infof("adding monitoring process, pid: %d, entity: %v", pid, entity)
+	if _, ok := c.monitoringProcesses[pid]; ok {
+		log.Infof("the process %d already monitoring, so no needs to add again", pid)
+		return
+	}
+	c.monitoringProcesses[pid] = monitorProcesses
 	c.updateMonitorStatusForProcess(pid, true)
-	for _, entity := range entities {
+	for _, entity := range monitorProcesses {
 		for _, host := range entity.ExposeHosts() {
 			c.localIPWithPid[host] = pid
 		}
@@ -463,29 +483,34 @@ func (c *ConnectionManager) printTotalAddressesWithPid(prefix string) {
 	log.Debugf("----------------------------")
 }
 
-func (c *ConnectionManager) shouldExcludeTheProcess(entities []api.ProcessInterface) bool {
-	// when the process contains multiple entity, and contains the cluster not exclude, then should not exclude the process
-	containsNotExcludeCluster := false
-	for _, entity := range entities {
-		if entity.DetectType() == api.Kubernetes { // for now, we only have the kubernetes detected process
-			namespace := entity.DetectProcess().(*kubernetes.Process).PodContainer().Pod.Namespace
-			if c.excludeNamespaces[namespace] {
-				return true
-			}
-			if cluster, _, found := strings.Cut(entity.Entity().ServiceName, "::"); found {
-				if !c.excludeClusters[cluster] {
-					containsNotExcludeCluster = true
-				}
-			} else {
-				containsNotExcludeCluster = true
-				break
-			}
-		}
-	}
-	return !containsNotExcludeCluster
+func (c *ConnectionManager) shouldMonitorProcesses(entities []api.ProcessInterface) []api.ProcessInterface {
+	return c.monitorFilter.ShouldIncludeProcesses(entities)
 }
 
-func (c *ConnectionManager) RemoveProcess(pid int32, entities []api.ProcessInterface) {
+func (c *ConnectionManager) checkConnectionIsExist(con *ConnectionInfo) bool {
+	// skip the check if the check time is not reach
+	if time.Since(con.LastCheckExistTime) < connectionCheckExistTime {
+		return true
+	}
+	con.LastCheckExistTime = time.Now()
+	var activateConn ActiveConnection
+	if err := c.activeConnectionMap.Lookup(con.ConnectionID, &activateConn); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			con.MarkDeletable = true
+			return false
+		}
+		log.Warnf("cannot found the active connection: %d-%d, err: %v", con.ConnectionID, con.RandomID, err)
+		return false
+	} else if activateConn.RandomID != 0 && activateConn.RandomID != con.RandomID {
+		log.Debugf("detect the connection: %d-%d is already closed(by difference random ID), so remove from the connection manager",
+			con.ConnectionID, con.RandomID)
+		con.MarkDeletable = true
+		return false
+	}
+	return true
+}
+
+func (c *ConnectionManager) RemoveProcess(pid int32, _ []api.ProcessInterface) {
 	c.monitoringProcessLock.Lock()
 	defer c.monitoringProcessLock.Unlock()
 	// delete monitoring process and IP addresses
@@ -501,10 +526,11 @@ func (c *ConnectionManager) RemoveProcess(pid int32, entities []api.ProcessInter
 func (c *ConnectionManager) RecheckAllProcesses(processes map[int32][]api.ProcessInterface) {
 	shouldMonitoringProcesses := make(map[int32][]api.ProcessInterface)
 	for pid, p := range processes {
-		if c.shouldExcludeTheProcess(p) {
+		monitorProcesses := c.shouldMonitorProcesses(p)
+		if len(monitorProcesses) == 0 {
 			continue
 		}
-		shouldMonitoringProcesses[pid] = p
+		shouldMonitoringProcesses[pid] = monitorProcesses
 	}
 	// checking the monitoring process
 	c.monitoringProcesses = shouldMonitoringProcesses
@@ -517,6 +543,8 @@ func (c *ConnectionManager) RecheckAllProcesses(processes map[int32][]api.Proces
 		processInBPF[int32(pid)] = true
 	}
 
+	c.monitoringProcessLock.RLock()
+	defer c.monitoringProcessLock.RUnlock()
 	// make sure BPF and user space are consistent
 	for pid := range processInBPF {
 		if _, ok := c.monitoringProcesses[pid]; !ok {
@@ -560,37 +588,50 @@ func (c *ConnectionManager) updateMonitorStatusForProcess(pid int32, monitor boo
 func (c *ConnectionManager) OnBuildConnectionLogFinished() {
 	// delete all connections which marked as deletable
 	// all deletable connection events been sent
-	deletableConnections := make([]string, 0)
+	deletableConnections := make(map[string]bool)
+	now := time.Now()
 	c.connections.IterCb(func(key string, v interface{}) {
 		con, ok := v.(*ConnectionInfo)
 		if !ok || con == nil {
 			return
 		}
 		// already mark as deletable or process not monitoring
-		shouldDelete := con.MarkDeletable || len(c.monitoringProcesses[int32(con.PID)]) == 0
+		shouldDelete := con.MarkDeletable || !c.ProcessIsMonitor(con.PID)
+		if !shouldDelete {
+			shouldDelete = !c.checkConnectionIsExist(con)
+		}
 
-		if shouldDelete {
-			deletableConnections = append(deletableConnections, key)
+		if shouldDelete && con.DeleteAfter == nil {
+			deleteAfterTime := now.Add(connectionDeleteDelayTime)
+			con.DeleteAfter = &deleteAfterTime
+			log.Debugf("detected the connection has mark as deletable, so add a delay timer, connection ID: %d, random ID: %d",
+				con.ConnectionID, con.RandomID)
+		}
+
+		if shouldDelete && now.After(*con.DeleteAfter) {
+			deletableConnections[key] = true
 		}
 	})
 
-	deleteFromUnfinished := make([]string, 0)
-	for conKey, processorFinished := range c.allUnfinishedConnections {
-		if *processorFinished {
-			deletableConnections = append(deletableConnections, conKey)
-			deleteFromUnfinished = append(deleteFromUnfinished, conKey)
-		}
-	}
-	for _, key := range deleteFromUnfinished {
-		delete(c.allUnfinishedConnections, key)
-	}
-
-	for _, key := range deletableConnections {
+	for key := range deletableConnections {
+		log.Debugf("deleting the connection in manager: %s", key)
 		c.connections.Remove(key)
 	}
 }
 
-func (c *ConnectionManager) SkipAllDataAnalyze(conID, ranID uint64) {
+func (c *ConnectionManager) SkipAllDataAnalyzeAndDowngradeProtocol(conID, ranID uint64) {
+	// setting connection protocol is break
+	connectionKey := fmt.Sprintf("%d_%d", conID, ranID)
+	data, exist := c.connections.Get(connectionKey)
+	if exist {
+		connection := data.(*ConnectionInfo)
+		connection.ProtocolBreak = true
+	} else {
+		// setting to the protocol break map for encase the runner not starting building logs
+		c.connectionProtocolBreakMap.Set(connectionKey, true, time.Minute)
+	}
+
+	// setting the connection skip data upload
 	var activateConn ActiveConnection
 	if err := c.activeConnectionMap.Lookup(conID, &activateConn); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {

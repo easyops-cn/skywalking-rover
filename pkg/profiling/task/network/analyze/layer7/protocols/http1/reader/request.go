@@ -34,6 +34,7 @@ type Request struct {
 	original     *http.Request
 	headerBuffer *buffer.Buffer
 	bodyBuffer   *buffer.Buffer
+	reader       *Reader
 }
 
 func (r *Request) Headers() http.Header {
@@ -48,8 +49,19 @@ func (r *Request) BodyBuffer() *buffer.Buffer {
 	return r.bodyBuffer
 }
 
+func (r *Request) Reader() *Reader {
+	return r.reader
+}
+
 func (r *Request) MinDataID() int {
 	return int(r.headerBuffer.FirstSocketBuffer().DataID())
+}
+
+func (r *Request) MaxDataID() int {
+	if r.bodyBuffer != nil {
+		return int(r.bodyBuffer.LastSocketBuffer().DataID())
+	}
+	return int(r.headerBuffer.LastSocketBuffer().DataID())
 }
 
 func (r *Request) Original() *http.Request {
@@ -57,11 +69,14 @@ func (r *Request) Original() *http.Request {
 }
 
 // nolint
-func ReadRequest(buf *buffer.Buffer, readBody bool) (*Request, enums.ParseResult, error) {
-	bufReader := bufio.NewReader(buf)
+func (r *Reader) ReadRequest(buf *buffer.Buffer, readBody bool) (*Request, enums.ParseResult, error) {
+	bufReader := newPooledReaderFromBuffer(buf)
+	defer func() {
+		releasePooledReader(bufReader)
+	}()
 	tp := textproto.NewReader(bufReader)
 	req := &http.Request{}
-	result := &Request{original: req}
+	result := &Request{original: req, reader: r}
 	result.MessageOpt = &MessageOpt{result}
 
 	headerStartPosition := buf.Position()

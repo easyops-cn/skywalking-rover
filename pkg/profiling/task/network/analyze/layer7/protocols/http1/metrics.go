@@ -204,7 +204,7 @@ func (h *Trace) Flush(duration int64, process api.ProcessInterface, traffic *bas
 		Latency:       duration,
 		TraceProvider: h.Trace.Provider().Name,
 		DetectPoint:   traffic.Role.String(),
-		Component:     traffic.Protocol.String(),
+		Component:     enums.ConnectionProtocolString(traffic.Protocol),
 		SSL:           traffic.IsSSL,
 		URI:           h.RequestURI,
 		Reason:        h.Type,
@@ -286,8 +286,8 @@ func (h *Trace) appendHTTPEvent(attaches []*v3.SpanAttachedEvent, process api.Pr
 
 func (h *Trace) appendSyscallEvents(attachEvents []*v3.SpanAttachedEvent, process api.ProcessInterface, traffic *base.ProcessTraffic,
 	message *reader.MessageOpt) []*v3.SpanAttachedEvent {
-	headerDetails := message.HeaderBuffer().Details()
-	bodyDetails := message.BodyBuffer().Details()
+	headerDetails := message.HeaderBuffer().BuildDetails()
+	bodyDetails := message.BodyBuffer().BuildDetails()
 	dataIDCache := make(map[uint64]bool)
 	for e := headerDetails.Front(); e != nil; e = e.Next() {
 		event := e.Value.(*events.SocketDetailEvent)

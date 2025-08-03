@@ -19,11 +19,15 @@ package btf
 
 import (
 	"context"
-	"hash/fnv"
 	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
+
+// queueChannelReducingCountCheckInterval is the interval to check the queue channel reducing count
+// if the reducing count is almost full, then added a warning log
+const queueChannelReducingCountCheckInterval = time.Second * 5
 
 type PartitionContext interface {
 	Start(ctx context.Context)
@@ -31,6 +35,7 @@ type PartitionContext interface {
 }
 
 type EventQueue struct {
+	name       string
 	count      int
 	receivers  []*mapReceiver
 	partitions []*partition
@@ -42,24 +47,26 @@ type mapReceiver struct {
 	emap         *ebpf.Map
 	perCPUBuffer int
 	dataSupplier func() interface{}
-	router       func(data interface{}) string
+	router       func(data interface{}) int
+	parallels    int
 }
 
-func NewEventQueue(partitionCount, sizePerPartition int, contextGenerator func() PartitionContext) *EventQueue {
+func NewEventQueue(name string, partitionCount, sizePerPartition int, contextGenerator func(partitionNum int) PartitionContext) *EventQueue {
 	partitions := make([]*partition, 0)
 	for i := 0; i < partitionCount; i++ {
-		partitions = append(partitions, newPartition(i, sizePerPartition, contextGenerator()))
+		partitions = append(partitions, newPartition(i, sizePerPartition, contextGenerator(i)))
 	}
-	return &EventQueue{count: partitionCount, partitions: partitions}
+	return &EventQueue{name: name, count: partitionCount, partitions: partitions}
 }
 
-func (e *EventQueue) RegisterReceiver(emap *ebpf.Map, perCPUBufferSize int, dataSupplier func() interface{},
-	routeGenerator func(data interface{}) string) {
+func (e *EventQueue) RegisterReceiver(emap *ebpf.Map, perCPUBufferSize, parallels int, dataSupplier func() interface{},
+	routeGenerator func(data interface{}) int) {
 	e.receivers = append(e.receivers, &mapReceiver{
 		emap:         emap,
 		perCPUBuffer: perCPUBufferSize,
 		dataSupplier: dataSupplier,
 		router:       routeGenerator,
+		parallels:    parallels,
 	})
 }
 
@@ -69,14 +76,9 @@ func (e *EventQueue) Start(ctx context.Context, linker *Linker) {
 	})
 }
 
-func (e *EventQueue) Push(key string, data interface{}) {
-	// calculate hash of key
-	h := fnv.New32a()
-	h.Write([]byte(key))
-	sum32 := int(h.Sum32())
-
+func (e *EventQueue) Push(key int, data interface{}) {
 	// append data
-	e.partitions[sum32%e.count].channel <- data
+	e.partitions[key%e.count].channel <- data
 }
 
 func (e *EventQueue) PartitionContexts() []PartitionContext {
@@ -92,7 +94,7 @@ func (e *EventQueue) start0(ctx context.Context, linker *Linker) {
 		func(receiver *mapReceiver) {
 			linker.ReadEventAsyncWithBufferSize(receiver.emap, func(data interface{}) {
 				e.routerTransformer(data, receiver.router)
-			}, receiver.perCPUBuffer, receiver.dataSupplier)
+			}, receiver.perCPUBuffer, r.parallels, receiver.dataSupplier)
 		}(r)
 	}
 
@@ -112,9 +114,30 @@ func (e *EventQueue) start0(ctx context.Context, linker *Linker) {
 			}
 		}(ctx, i)
 	}
+
+	// channel reducing count check
+	go func() {
+		ticker := time.NewTicker(queueChannelReducingCountCheckInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				for _, p := range e.partitions {
+					reducingCount := len(p.channel)
+					if reducingCount > cap(p.channel)*9/10 {
+						log.Warnf("queue %s partition %d reducing count is almost full, "+
+							"please trying to increase the parallels count or queue size, status: %d/%d",
+							e.name, p.index, reducingCount, cap(p.channel))
+					}
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
 }
 
-func (e *EventQueue) routerTransformer(data interface{}, routeGenerator func(data interface{}) string) {
+func (e *EventQueue) routerTransformer(data interface{}, routeGenerator func(data interface{}) int) {
 	key := routeGenerator(data)
 	e.Push(key, data)
 }

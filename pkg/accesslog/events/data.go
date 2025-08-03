@@ -20,11 +20,12 @@ package events
 import (
 	"fmt"
 
+	"github.com/apache/skywalking-rover/pkg/tools/btf"
 	"github.com/apache/skywalking-rover/pkg/tools/enums"
 )
 
 type SocketDataUploadEvent struct {
-	Protocol     enums.ConnectionProtocol
+	Protocol0    enums.ConnectionProtocol
 	HaveReduce   uint8
 	Direction0   enums.SocketDataDirection
 	Finished     uint8
@@ -35,8 +36,34 @@ type SocketDataUploadEvent struct {
 	ConnectionID uint64
 	RandomID     uint64
 	DataID0      uint64
+	PrevDataID0  uint64
 	TotalSize0   uint64
-	Buffer       [2048]byte
+	Buffer       [20480]byte
+}
+
+func (s *SocketDataUploadEvent) ReleaseBuffer() *[20480]byte {
+	return &s.Buffer
+}
+
+func (s *SocketDataUploadEvent) ReadFrom(r btf.Reader) {
+	s.Protocol0 = enums.ConnectionProtocol(r.ReadUint8())
+	s.HaveReduce = r.ReadUint8()
+	s.Direction0 = enums.SocketDataDirection(r.ReadUint8())
+	s.Finished = r.ReadUint8()
+	s.Sequence0 = r.ReadUint16()
+	s.DataLen = r.ReadUint16()
+	s.StartTime0 = r.ReadUint64()
+	s.EndTime0 = r.ReadUint64()
+	s.ConnectionID = r.ReadUint64()
+	s.RandomID = r.ReadUint64()
+	s.DataID0 = r.ReadUint64()
+	s.PrevDataID0 = r.ReadUint64()
+	s.TotalSize0 = r.ReadUint64()
+	r.ReadUint8Array(s.Buffer[:], 20480)
+}
+
+func (s *SocketDataUploadEvent) Protocol() enums.ConnectionProtocol {
+	return s.Protocol0
 }
 
 func (s *SocketDataUploadEvent) GenerateConnectionID() string {
@@ -73,6 +100,10 @@ func (s *SocketDataUploadEvent) IsFinished() bool {
 
 func (s *SocketDataUploadEvent) DataID() uint64 {
 	return s.DataID0
+}
+
+func (s *SocketDataUploadEvent) PrevDataID() uint64 {
+	return s.PrevDataID0
 }
 
 func (s *SocketDataUploadEvent) DataSequence() int {

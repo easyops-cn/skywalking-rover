@@ -21,10 +21,12 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru"
@@ -35,6 +37,10 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/util/cache"
+	"k8s.io/apimachinery/pkg/util/rand"
 
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -50,7 +56,12 @@ import (
 
 var log = logger.GetLogger("process", "finder", "kubernetes")
 
-var kubepodsRegex = regexp.MustCompile(`cri-containerd-(?P<Group>\w+)\.scope`)
+var (
+	kubepodsRegex      = regexp.MustCompile(`cri-containerd-(?P<Group>\w+)\.scope`)
+	openShiftPodsRegex = regexp.MustCompile(`crio-(?P<Group>\w+)\.scope`)
+	ipExistTimeout     = time.Minute * 10
+	ipSearchParallel   = 10
+)
 
 type ProcessFinder struct {
 	conf *Config
@@ -65,14 +76,30 @@ type ProcessFinder struct {
 
 	// k8s clients
 	k8sConfig *rest.Config
-	registry  *Registry
+	registry  Registry
 	CLI       *kubernetes.Clientset
 
-	// runtime config
-	namespaces []string
+	// for IsPodIP check
+	podIPChecker *cache.Expiring
+	podIPMutexes map[int]*sync.Mutex
 }
 
 func (f *ProcessFinder) Init(ctx context.Context, conf base.FinderBaseConfig, manager base.ProcessManager) error {
+	return f.InitWithRegistry(ctx, conf, manager, func(clientset *kubernetes.Clientset) Registry {
+		config := conf.(*Config)
+		var namespaces []string
+		// namespace update
+		if config.Namespaces != "" {
+			namespaces = strings.Split(config.Namespaces, ",")
+		} else {
+			namespaces = []string{v1.NamespaceAll}
+		}
+		return NewStaticNamespaceRegistry(clientset, namespaces, config.NodeName)
+	})
+}
+
+func (f *ProcessFinder) InitWithRegistry(ctx context.Context, conf base.FinderBaseConfig, manager base.ProcessManager,
+	registrySupplier func(*kubernetes.Clientset) Registry) error {
 	f.clusterName = manager.GetModuleManager().FindModule(core.ModuleName).(core.Operator).ClusterName()
 	k8sConf, cli, err := f.validateConfig(ctx, conf.(*Config))
 	if err != nil {
@@ -84,13 +111,18 @@ func (f *ProcessFinder) Init(ctx context.Context, conf base.FinderBaseConfig, ma
 
 	f.ctx, f.cancelCtx = context.WithCancel(ctx)
 	f.stopChan = make(chan struct{}, 1)
-	f.registry = NewRegistry(f.CLI, f.namespaces, f.conf.NodeName)
+	f.registry = registrySupplier(cli)
 	f.manager = manager
-	cache, err := lru.New(5000)
+	f.podIPChecker = cache.NewExpiring()
+	f.podIPMutexes = make(map[int]*sync.Mutex)
+	for i := 0; i < ipSearchParallel; i++ {
+		f.podIPMutexes[i] = &sync.Mutex{}
+	}
+	processCache, err := lru.New(5000)
 	if err != nil {
 		return err
 	}
-	f.processCache = cache
+	f.processCache = processCache
 
 	return nil
 }
@@ -110,13 +142,6 @@ func (f *ProcessFinder) validateConfig(ctx context.Context, conf *Config) (*rest
 	_, err = cli.CoreV1().Nodes().Get(ctx, conf.NodeName, metav1.GetOptions{})
 	if err != nil {
 		return nil, nil, fmt.Errorf("could not found the node: %s, %v", conf.NodeName, err)
-	}
-
-	// namespace update
-	if conf.Namespaces != "" {
-		f.namespaces = strings.Split(conf.Namespaces, ",")
-	} else {
-		f.namespaces = []string{v1.NamespaceAll}
 	}
 
 	// process builders
@@ -184,7 +209,7 @@ func (f *ProcessFinder) buildProcess(p *process.Process, detectedProcesses []api
 		return detectedProcesses, true
 	}
 
-	cgroups, err := f.getProcessCGroup(p.Pid)
+	cgroups, err := f.GetProcessCGroup(p.Pid)
 	if err != nil {
 		return detectedProcesses, false
 	}
@@ -201,7 +226,7 @@ func (f *ProcessFinder) buildProcess(p *process.Process, detectedProcesses []api
 	}
 
 	// find process builder
-	ps, err := f.buildProcesses(p, c)
+	ps, err := f.BuildProcesses(p, c)
 	if err != nil {
 		log.Warnf("find process builder error for pid: %d, err: %v", p.Pid, err)
 		return detectedProcesses, false
@@ -214,7 +239,7 @@ func (f *ProcessFinder) buildProcess(p *process.Process, detectedProcesses []api
 	return detectedProcesses, true
 }
 
-func (f *ProcessFinder) buildProcesses(p *process.Process, pc *PodContainer) ([]*Process, error) {
+func (f *ProcessFinder) BuildProcesses(p *process.Process, pc *PodContainer) ([]*Process, error) {
 	// find builder
 	builders := make([]*ProcessBuilder, 0)
 	for _, b := range f.conf.Analyzers {
@@ -266,15 +291,15 @@ func (f *ProcessFinder) buildEntity(err error, ps *process.Process, pc *PodConta
 	return renderTemplate(entity, ps, pc, f)
 }
 
-func (f *ProcessFinder) getProcessCGroup(pid int32) ([]string, error) {
-	processCgroupFilePath := host.GetFileInHost(fmt.Sprintf("/proc/%d/cgroup", pid))
+func (f *ProcessFinder) GetProcessCGroup(pid int32) ([]string, error) {
+	processCgroupFilePath := host.GetHostProcInHost(fmt.Sprintf("%d/cgroup", pid))
 	cgroupFile, err := os.Open(processCgroupFilePath)
 	if err != nil {
 		return nil, err
 	}
 	defer cgroupFile.Close()
 
-	cache := make(map[string]bool)
+	cgroups := make(map[string]bool)
 	scanner := bufio.NewScanner(cgroupFile)
 	for scanner.Scan() {
 		infos := strings.Split(scanner.Text(), ":")
@@ -289,14 +314,17 @@ func (f *ProcessFinder) getProcessCGroup(pid int32) ([]string, error) {
 			if kubepod := kubepodsRegex.FindStringSubmatch(path); len(kubepod) >= 1 {
 				path = kubepod[1]
 			}
-			cache[path] = true
+			if openShiftPod := openShiftPodsRegex.FindStringSubmatch(path); len(openShiftPod) >= 1 {
+				path = openShiftPod[1]
+			}
+			cgroups[path] = true
 		}
 	}
-	if len(cache) == 0 {
+	if len(cgroups) == 0 {
 		return nil, fmt.Errorf("no cgroups")
 	}
 	result := make([]string, 0)
-	for k := range cache {
+	for k := range cgroups {
 		result = append(result, k)
 	}
 	return result, nil
@@ -382,21 +410,6 @@ func (f *ProcessFinder) ParseProcessID(ps api.DetectedProcess, downstream *v3.EB
 }
 
 func (f *ProcessFinder) ShouldMonitor(pid int32) bool {
-	pidList, err := process.Pids()
-	if err != nil {
-		return false
-	}
-	pidExist := false
-	for _, p := range pidList {
-		if p == pid {
-			pidExist = true
-			break
-		}
-	}
-	if !pidExist {
-		return false
-	}
-
 	newProcess, err := process.NewProcess(pid)
 	if err != nil {
 		return false
@@ -408,4 +421,33 @@ func (f *ProcessFinder) ShouldMonitor(pid int32) bool {
 	}
 	f.manager.AddDetectedProcess(processes)
 	return true
+}
+
+func (f *ProcessFinder) IsPodIP(ip string) (bool, error) {
+	val, exist := f.podIPChecker.Get(ip)
+	if exist {
+		return val.(bool), nil
+	}
+
+	// parallels the search
+	h := fnv.New32a()
+	h.Write([]byte(ip))
+	sum32 := int(h.Sum32())
+	mutex := f.podIPMutexes[sum32%ipSearchParallel]
+	mutex.Lock()
+	defer mutex.Unlock()
+
+	pods, err := f.CLI.CoreV1().Pods(v1.NamespaceAll).List(f.ctx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("status.podIP", ip).String(),
+		Limit:         1,
+	})
+	if err != nil {
+		return false, err
+	}
+	found := len(pods.Items) > 0
+
+	// the timeout added a random value to avoid the cache avalanche
+	addedTime := time.Second * time.Duration(rand.IntnRange(10, 60))
+	f.podIPChecker.Set(ip, found, ipExistTimeout+addedTime)
+	return found, nil
 }

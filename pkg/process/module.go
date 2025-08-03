@@ -25,6 +25,7 @@ import (
 	"github.com/apache/skywalking-rover/pkg/module"
 	"github.com/apache/skywalking-rover/pkg/process/api"
 	"github.com/apache/skywalking-rover/pkg/process/finders"
+	"github.com/apache/skywalking-rover/pkg/process/finders/kubernetes"
 )
 
 const ModuleName = "process_discovery"
@@ -70,7 +71,7 @@ func (m *Module) NotifyStartSuccess() {
 	m.manager.Start()
 }
 
-func (m *Module) Shutdown(ctx context.Context, mgr *module.Manager) error {
+func (m *Module) Shutdown(context.Context, *module.Manager) error {
 	return m.manager.Shutdown()
 }
 
@@ -104,4 +105,12 @@ func (m *Module) ShouldMonitor(pid int32) bool {
 
 func (m *Module) NodeName() string {
 	return m.config.Kubernetes.NodeName
+}
+
+func (m *Module) IsPodIP(ip string) (bool, error) {
+	k8sFinder, exist := m.manager.Finder(api.Kubernetes)
+	if !exist {
+		return false, nil
+	}
+	return k8sFinder.(*kubernetes.ProcessFinder).IsPodIP(ip)
 }

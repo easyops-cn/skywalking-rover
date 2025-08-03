@@ -18,19 +18,27 @@
 package ip
 
 import (
+	"fmt"
 	"net"
 	"syscall"
-
-	"github.com/apache/skywalking-rover/pkg/logger"
 
 	"github.com/florianl/go-conntrack"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/apache/skywalking-rover/pkg/logger"
+	"github.com/apache/skywalking-rover/pkg/tools"
 )
 
 var log = logger.GetLogger("tools", "ip")
 
-var numberStrategies = map[string]uint8{"tcp": syscall.IPPROTO_TCP, "udp": syscall.IPPROTO_UDP}
+var numberStrategies = []struct {
+	name  string
+	proto uint8
+}{{
+	name:  "tcp",
+	proto: syscall.IPPROTO_TCP,
+}}
 
 type ConnTrack struct {
 	tracker *conntrack.Nfct
@@ -41,33 +49,48 @@ func NewConnTrack() (*ConnTrack, error) {
 	if err != nil {
 		return nil, err
 	}
+
 	return &ConnTrack{tracker: nfct}, nil
 }
 
-func (c *ConnTrack) UpdateRealPeerAddress(addr *SocketPair) bool {
+func (c *ConnTrack) UpdateRealPeerAddress(addr *SocketPair) error {
 	family := conntrack.IPv4
 	if addr.Family == unix.AF_INET6 {
 		family = conntrack.IPv6
 	}
 
 	tuple := c.parseSocketToTuple(addr)
-	for name, strategy := range numberStrategies {
-		tuple.Proto.Number = &strategy
+	for _, info := range numberStrategies {
+		tuple.Proto.Number = &(info.proto)
 
+		// using get to query protocol
 		session, e := c.tracker.Get(conntrack.Conntrack, family, conntrack.Con{Origin: tuple})
 		if e != nil {
-			// try to get the reply session, if the strategy not exists or from accept events, have error is normal
-			log.Debugf("cannot get the conntrack session, strategy: %s, error: %v", name, e)
-			continue
+			// try to get the reply session, if the info not exists or from accept events, have error is normal
+			return fmt.Errorf("cannot get the conntrack session, type: %s, family: %d, origin src: %s:%d, origin dest: %s:%d, error: %v", info.name,
+				family, tuple.Src, *tuple.Proto.SrcPort, tuple.Dst, *tuple.Proto.DstPort, e)
 		}
 
 		if res := c.filterValidateReply(session, tuple); res != nil {
-			addr.DestIP = res.Src.String()
-			return true
+			if !ShouldIgnoreConntrack(addr.DestIP, res.Src.String(), *res.Proto.SrcPort) {
+				addr.DestIP = res.Src.String()
+				addr.NeedConnTrack = false
+				log.Debugf("update real peer address from conntrack: %s:%d", addr.DestIP, addr.DestPort)
+			} else {
+				log.Debugf("ignore conntrack, original dest IP: %s:%d, conntrack IP: %s:%d",
+					addr.DestIP, addr.DestPort, res.Src.String(), *res.Proto.SrcPort)
+			}
+			return nil
 		}
 	}
+	return nil
+}
 
-	return false
+func ShouldIgnoreConntrack(originalDestIP, conntrackIP string, conntrackPort uint16) bool {
+	// if the original dest IP is not local host
+	// and the conntrack IP is local host, and port is 15001, such as 127.0.0.1:15001, means the conntrack is to istio-proxy
+	// then we should ignore the conntrack
+	return conntrackPort == 15001 && tools.IsLocalHostAddress(conntrackIP) && !tools.IsLocalHostAddress(originalDestIP)
 }
 
 func (c *ConnTrack) parseSocketToTuple(addr *SocketPair) *conntrack.IPTuple {

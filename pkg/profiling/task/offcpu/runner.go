@@ -71,13 +71,13 @@ type Runner struct {
 	flushDataNotify context.CancelFunc
 }
 
-func NewRunner(config *base.TaskConfig, moduleMgr *module.Manager) (base.ProfileTaskRunner, error) {
+func NewRunner(_ *base.TaskConfig, _ *module.Manager) (base.ProfileTaskRunner, error) {
 	return &Runner{
 		base: base.NewBaseRunner(),
 	}, nil
 }
 
-func (r *Runner) Init(task *base.ProfilingTask, processes []api.ProcessInterface) error {
+func (r *Runner) Init(_ *base.ProfilingTask, processes []api.ProcessInterface) error {
 	if len(processes) != 1 {
 		return fmt.Errorf("the processes count must be 1, current is: %d", len(processes))
 	}
@@ -94,7 +94,7 @@ func (r *Runner) Init(task *base.ProfilingTask, processes []api.ProcessInterface
 	return nil
 }
 
-func (r *Runner) Run(ctx context.Context, notify base.ProfilingRunningSuccessNotify) error {
+func (r *Runner) Run(_ context.Context, notify base.ProfilingRunningSuccessNotify) error {
 	objs := bpfObjects{}
 	spec, err := loadBpf()
 	if err != nil {
@@ -113,19 +113,29 @@ func (r *Runner) Run(ctx context.Context, notify base.ProfilingRunningSuccessNot
 	if !replacedPid {
 		return fmt.Errorf("replace the monitor pid failure")
 	}
-	if err1 := spec.LoadAndAssign(&objs, btf.GetEBPFCollectionOptionsIfNeed()); err1 != nil {
+	if err1 := spec.LoadAndAssign(&objs, btf.GetEBPFCollectionOptionsIfNeed(spec)); err1 != nil {
 		return err1
 	}
 	r.bpf = &objs
 
 	symbols := r.findMatchesSymbol()
 	linker := btf.NewLinker()
-	switchers := make(map[string]*ebpf.Program)
+	linkedCount := 0
 	for _, symbol := range symbols {
+		switchers := make(map[string]*ebpf.Program)
 		switchers[symbol] = objs.DoFinishTaskSwitch
+		err = linker.AddLinkOrError(link.Kprobe, switchers)
+		if err != nil {
+			log.Warnf("link to finish task swtich(%s) failure: %v", symbol, err)
+			continue
+		}
+		linkedCount++
 	}
 
-	linker.AddLink(link.Kprobe, switchers)
+	if linkedCount == 0 {
+		return fmt.Errorf("link to finish task swtich failure: no symbol linked")
+	}
+
 	if err := linker.HasError(); err != nil {
 		return fmt.Errorf("link to finish task swtich failure: %v", err)
 	}
@@ -140,11 +150,12 @@ func (r *Runner) findMatchesSymbol() []string {
 	if r.kernelProfiling == nil {
 		return []string{defaultKernelSymbol}
 	}
-	res, err := r.kernelProfiling.FindMultipleSymbolByRegex(`finish_task_switch(\.\w+\.\d+)?`)
+	res, err := r.kernelProfiling.FindMultipleSymbolByRegex(`^finish_task_switch$|^finish_task_switch\.isra\.\d$`)
 	if err != nil {
 		log.Warnf("found symbol error: %v", err)
 		return []string{defaultKernelSymbol}
 	}
+	log.Debugf("total found %d off cpu symbols: %v", len(res), res)
 	return res
 }
 
@@ -185,6 +196,7 @@ func (r *Runner) FlushData() ([]*v3.EBPFProfilingData, error) {
 	stacks := r.bpf.Stacks
 	result := make([]*v3.EBPFProfilingData, 0)
 	stackSymbols := make([]uint64, 100)
+	count := 0
 	for iterate.Next(&stack, &counter) {
 		metadatas := make([]*v3.EBPFProfilingStackMetadata, 0)
 		// kernel stack
@@ -212,6 +224,7 @@ func (r *Runner) FlushData() ([]*v3.EBPFProfilingData, error) {
 		}
 		r.previousStacks[stack] = counter
 		if switchCount <= 0 {
+			log.Debugf("the dump count is 0 for stack: %v", stack)
 			continue
 		}
 
@@ -225,6 +238,7 @@ func (r *Runner) FlushData() ([]*v3.EBPFProfilingData, error) {
 			},
 		})
 	}
+	log.Debugf("total found stacks: %d", count)
 
 	if r.flushDataNotify != nil {
 		r.flushDataNotify()

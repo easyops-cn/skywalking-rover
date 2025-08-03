@@ -28,15 +28,15 @@ import (
 )
 
 type NetworkHTTPAvgResponseTimeChecker struct {
-	*common.HTTPBasedChecker[*processNetworkAvgResponseTimeStatics]
+	*common.HTTPBasedChecker
 }
 
 func NewNetworkAvgResponseTimeChecker() *NetworkHTTPAvgResponseTimeChecker {
 	return &NetworkHTTPAvgResponseTimeChecker{}
 }
 
-func (n *NetworkHTTPAvgResponseTimeChecker) Init(config *base.ContinuousConfig) error {
-	n.HTTPBasedChecker = common.NewHTTPBasedChecker[*processNetworkAvgResponseTimeStatics](
+func (n *NetworkHTTPAvgResponseTimeChecker) Init(*base.ContinuousConfig) error {
+	n.HTTPBasedChecker = common.NewHTTPBasedChecker(
 		base.CheckTypeHTTPAvgResponseTime, func(val string) (float64, error) {
 			return strconv.ParseFloat(val, 64)
 		}, func() base.WindowData[network.BufferEvent, float64] {

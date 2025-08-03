@@ -24,7 +24,7 @@ import (
 )
 
 type SocketDataUploadEvent struct {
-	Protocol     enums.ConnectionProtocol
+	Protocol0    enums.ConnectionProtocol
 	HaveReduce   uint8
 	Direction0   enums.SocketDataDirection
 	Finished     uint8
@@ -35,8 +35,17 @@ type SocketDataUploadEvent struct {
 	ConnectionID uint64
 	RandomID     uint64
 	DataID0      uint64
+	PrevDataID0  uint64
 	TotalSize0   uint64
-	Buffer       [2048]byte
+	Buffer       [1024]byte
+}
+
+func (s *SocketDataUploadEvent) ReleaseBuffer() *[1024]byte {
+	return &s.Buffer
+}
+
+func (s *SocketDataUploadEvent) Protocol() enums.ConnectionProtocol {
+	return s.Protocol0
 }
 
 func (s *SocketDataUploadEvent) GenerateConnectionID() string {
@@ -75,6 +84,10 @@ func (s *SocketDataUploadEvent) DataID() uint64 {
 	return s.DataID0
 }
 
+func (s *SocketDataUploadEvent) PrevDataID() uint64 {
+	return s.PrevDataID0
+}
+
 func (s *SocketDataUploadEvent) DataSequence() int {
 	return int(s.Sequence0)
 }
@@ -102,6 +115,10 @@ type SocketDetailEvent struct {
 	RTTCount         uint8
 	Protocol         enums.ConnectionProtocol
 	RTTTime          uint32
+}
+
+func (s *SocketDetailEvent) Time() uint64 {
+	return 0
 }
 
 func (s *SocketDetailEvent) DataID() uint64 {

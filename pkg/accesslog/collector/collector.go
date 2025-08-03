@@ -19,8 +19,11 @@ package collector
 
 import (
 	"github.com/apache/skywalking-rover/pkg/accesslog/common"
+	"github.com/apache/skywalking-rover/pkg/logger"
 	"github.com/apache/skywalking-rover/pkg/module"
 )
+
+var log = logger.GetLogger("accesslog", "collector")
 
 type Collector interface {
 	Start(mgr *module.Manager, context *common.AccessLogContext) error
@@ -31,9 +34,9 @@ func Collectors() []Collector {
 	return []Collector{
 		l24CollectorsInstance,
 		transferCollectInstance,
-		closeCollectorInstance,
-		connectCollectInstance,
+		NewConnectionCollector([]CollectFilter{zTunnelCollectInstance}),
 		tlsCollectInstance,
 		processCollectInstance,
+		zTunnelCollectInstance,
 	}
 }

@@ -101,6 +101,7 @@ type Linker struct {
 	closeOnce sync.Once
 
 	linkedUProbes map[string]bool
+	linkMutex     sync.Mutex
 }
 
 func NewLinker() *Linker {
@@ -154,6 +155,8 @@ func (m *Linker) AddSysCallWithKProbe(call string, linkK LinkFunc, p *ebpf.Progr
 	if p == nil {
 		return
 	}
+	m.linkMutex.Lock()
+	defer m.linkMutex.Unlock()
 	kprobe, err := linkK(syscallPrefix+call, p, nil)
 
 	if err != nil {
@@ -165,30 +168,48 @@ func (m *Linker) AddSysCallWithKProbe(call string, linkK LinkFunc, p *ebpf.Progr
 }
 
 func (m *Linker) AddTracePoint(sys, name string, p *ebpf.Program) {
+	m.linkMutex.Lock()
+	defer m.linkMutex.Unlock()
 	l, e := link.Tracepoint(sys, name, p, nil)
 	if e != nil {
 		m.errors = multierror.Append(m.errors, fmt.Errorf("open %s error: %v", name, e))
 	} else {
+		log.Debugf("attach to the tracepoint: sys: %s, name: %s", sys, name)
 		m.closers = append(m.closers, l)
 	}
 }
 
-func (m *Linker) ReadEventAsync(emap *ebpf.Map, reader RingBufferReader, dataSupplier func() interface{}) {
-	m.ReadEventAsyncWithBufferSize(emap, reader, os.Getpagesize(), dataSupplier)
+func (m *Linker) ReadEventAsync(emap *ebpf.Map, bufReader RingBufferReader, dataSupplier func() interface{}) {
+	m.ReadEventAsyncWithBufferSize(emap, bufReader, os.Getpagesize(), 1, dataSupplier)
 }
 
-func (m *Linker) ReadEventAsyncWithBufferSize(emap *ebpf.Map, reader RingBufferReader, perCPUBuffer int, dataSupplier func() interface{}) {
+func (m *Linker) ReadEventAsyncWithBufferSize(emap *ebpf.Map, bufReader RingBufferReader, perCPUBuffer,
+	parallels int, dataSupplier func() interface{}) {
 	rd, err := perf.NewReader(emap, perCPUBuffer)
 	if err != nil {
 		m.errors = multierror.Append(m.errors, fmt.Errorf("open ring buffer error: %v", err))
 		return
 	}
+	if parallels < 1 {
+		m.errors = multierror.Append(m.errors, fmt.Errorf("parallels rading count must bigger than 1"))
+		return
+	}
 	m.closers = append(m.closers, rd)
 
+	recordBuilder := newPerfRecordBuilder(dataSupplier())
+	for i := 0; i < parallels; i++ {
+		m.asyncReadEvent(rd, emap, recordBuilder, dataSupplier, bufReader)
+	}
+}
+
+func (m *Linker) asyncReadEvent(rd *perf.Reader, emap *ebpf.Map, recordPool *perfRecordBuilder,
+	dataSupplier func() interface{}, bufReader RingBufferReader) {
 	go func() {
 		for {
-			record, err := rd.Read()
+			record := recordPool.GetRecord()
+			err := rd.ReadInto(record)
 			if err != nil {
+				recordPool.PutRecord(record)
 				if errors.Is(err, perf.ErrClosed) {
 					return
 				}
@@ -199,17 +220,32 @@ func (m *Linker) ReadEventAsyncWithBufferSize(emap *ebpf.Map, reader RingBufferR
 			if record.LostSamples != 0 {
 				// log.Warnf("perf event queue(%s) full, dropped %d samples", emap.String(), record.LostSamples)
 				lostSamplerCounter.Add(float64(record.LostSamples))
+				log.Warnf("perf event queue(%s) full, dropped %d samples", emap.String(), record.LostSamples)
+				recordPool.PutRecord(record)
 				continue
 			}
 
 			data := dataSupplier()
-			if err := binary.Read(bytes.NewBuffer(record.RawSample), binary.LittleEndian, data); err != nil {
-				log.Warnf("parsing data from %s, raw size: %d, ringbuffer error: %v", emap.String(), len(record.RawSample), err)
-				continue
+			if r, ok := data.(EventReader); ok {
+				sampleReader := NewReader(record.RawSample)
+				r.ReadFrom(sampleReader)
+				if readErr := sampleReader.HasError(); readErr != nil {
+					log.Warnf("parsing data from %s, raw size: %d, ringbuffer error: %v", emap.String(), len(record.RawSample), err)
+					recordPool.PutRecord(record)
+					continue
+				}
+			} else {
+				if err := binary.Read(bytes.NewBuffer(record.RawSample), binary.LittleEndian, data); err != nil {
+					log.Warnf("parsing data from %s, raw size: %d, ringbuffer error: %v", emap.String(), len(record.RawSample), err)
+					recordPool.PutRecord(record)
+					continue
+				}
 			}
 
-			reader(data)
 			readSamplerCounter.Inc()
+			bufReader(data)
+
+			recordPool.PutRecord(record)
 		}
 	}()
 }
@@ -266,6 +302,8 @@ func (u *UProbeExeFile) AddLinkWithType(symbol string, enter bool, p *ebpf.Progr
 }
 
 func (u *UProbeExeFile) addLinkWithType0(symbol string, enter bool, p *ebpf.Program, customizeAddress uint64) (link.Link, error) {
+	u.linker.linkMutex.Lock()
+	defer u.linker.linkMutex.Unlock()
 	// check already linked
 	uprobeIdentity := fmt.Sprintf("%s_%s_%t_%d", u.addr, symbol, enter, customizeAddress)
 	if u.linker.linkedUProbes[uprobeIdentity] {
@@ -395,4 +433,35 @@ func (m *Linker) Close() error {
 		}
 	})
 	return err
+}
+
+type perfRecordBuilder struct {
+	dataSize int
+	pool     sync.Pool
+}
+
+func newPerfRecordBuilder(data interface{}) *perfRecordBuilder {
+	// added 8 bytes means fix some event not aligned
+	var size = binary.Size(data) + 8
+	if r, ok := data.(EventReader); ok {
+		reader := newSizeCalcReader()
+		r.ReadFrom(reader)
+		size = reader.Size() + 8
+	}
+
+	builder := &perfRecordBuilder{
+		dataSize: size,
+	}
+	builder.pool.New = func() any {
+		return &perf.Record{RawSample: make([]byte, 0, builder.dataSize)}
+	}
+	return builder
+}
+
+func (p *perfRecordBuilder) GetRecord() *perf.Record {
+	return p.pool.Get().(*perf.Record)
+}
+
+func (p *perfRecordBuilder) PutRecord(r *perf.Record) {
+	p.pool.Put(r)
 }

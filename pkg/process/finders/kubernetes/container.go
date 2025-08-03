@@ -39,11 +39,11 @@ type PodContainer struct {
 	ContainerStatus v1.ContainerStatus
 
 	// the kubernetes resource registry
-	registry *Registry
+	registry Registry
 }
 
 // AnalyzeContainers means query the containers by pod
-func AnalyzeContainers(pod *v1.Pod, registry *Registry) []*PodContainer {
+func AnalyzeContainers(pod *v1.Pod, registry Registry) []*PodContainer {
 	containers := make([]*PodContainer, 0)
 	// nolint
 	for _, cs := range pod.Status.ContainerStatuses {
@@ -70,6 +70,7 @@ func (c *PodContainer) CGroupID() string {
 	cgroupID = strings.TrimPrefix(cgroupID, "containerd://")
 	cgroupID = strings.TrimPrefix(cgroupID, "dockerd://")
 	cgroupID = strings.TrimPrefix(cgroupID, "docker://")
+	cgroupID = strings.TrimPrefix(cgroupID, "cri-o://")
 	return cgroupID
 }
 

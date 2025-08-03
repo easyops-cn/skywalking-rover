@@ -2,6 +2,69 @@ Changes by Version
 ==================
 Release Notes.
 
+0.8.0
+------------------
+#### Features
+* Separate multiple process for reading connection information in the access log module.
+* Add a delay time before delete the connection in the access log module.
+* Fix context structs parameters for tracepoint programs.
+* Improve the build of skywalking-rover by adding some options.
+* Decode the BPF data by self instant `binary.Read` to reduce CPU usage.
+* Fix the unaligned memory accesses for `upload_socket_data_buf`.
+* Support for connecting to the backend server over TLS without requiring `ca.pem`.
+* Fix missing the first socket detail event in HTTPS protocol.
+* Support parallel parsing protocol data in the access log module.
+* Upgrade Go library to `1.22`, eBPF library to `0.16.0`.
+* Reduce missing details issue in the access log module.
+* Improve HTTP/1.x protocol parsing strategy to encase missing data.
+* Add gRPC sender to sending the access log to the backend.
+* Add warning log when the event queue almost full in the access log module.
+* Reduce unessential `conntrack` query when detect new connection.
+* Reduce CPU and memory usage in the access log module.
+* Reduce handle connection event time in the access log module.
+* Downgrade the protocol of connection when protocol break in the access log module.
+* Bump up go version to `1.24` and eBPF library to `0.18.0`.
+* Support detect ztunnel environment in the inbound request.
+* Increase the transmit buffer size in the network profiling and access log module.
+
+#### Bug Fixes
+* Fix the base image cannot run in the arm64.
+
+#### Documentation
+* Add a dead link checker in the CI.
+
+#### Issues and PR
+- All issues are [here](https://github.com/apache/skywalking/milestone/228?closed=1)
+- All and pull requests are [here](https://github.com/apache/skywalking-rover/milestone/8?closed=1)
+
+0.7.0
+------------------
+#### Features
+* Upgrade LLVM to `18`.
+* Support propagation the excluding namespaces in the access log to the backend.
+* Add `pprof` module for observe self.
+* Add detect process from `CRI-O` container in Kubernetes.
+* Introduce `MonitorFilter` into access log module. 
+* Support monitoring ztunnel to adapt istio ambient mode.
+* Enhance get connection address strategy in access log module.
+* Reduce file mount needs when deploy in the Kubernetes, split env name `ROVER_HOST_MAPPING` to `ROVER_HOST_PROC_MAPPING` and `ROVER_HOST_ETC_MAPPING`.
+
+#### Bug Fixes
+* Fixed the issue where `conntrack` could not find the Reply IP in the access log module.
+* Fix errors when compiling C source files into eBPF bytecode on a system with Linux headers version 6.2 or higher.
+* Fixed `ip_list_rcv` probe is not exist in older linux kernel.
+* Fix concurrent map operation in the access log module.
+* Fix the profiling cannot found process issue.
+* Fix cannot translate peer address in some UDP scenarios.
+* Fix the protocol logs may be missing if the process is short-lived.
+* Fix some connections not called close syscall, causing unnecessary memory usage.
+
+#### Documentation
+
+#### Issues and PR
+- All issues are [here](https://github.com/apache/skywalking/milestone/209?closed=1)
+- All and pull requests are [here](https://github.com/apache/skywalking-rover/milestone/7?closed=1)
+
 0.6.0
 ------------------
 #### Features

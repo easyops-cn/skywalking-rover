@@ -138,13 +138,13 @@ func (m *Manager) initTaskContext(taskContext *Context) error {
 	// init runner
 	var r base.ProfileTaskRunner
 	task := taskContext.task
-	if runner, err := NewProfilingRunner(task.TargetType, m.taskConfig, m.moduleMgr); err != nil {
+	runner, err := NewProfilingRunner(task.TargetType, m.taskConfig, m.moduleMgr)
+	if err != nil {
 		return err
 	} else if err := runner.Init(task, taskContext.processes); err != nil {
 		return fmt.Errorf("could not init %s runner for task: %s: %v", task.TriggerType, task.TaskID, err)
-	} else {
-		r = runner
 	}
+	r = runner
 
 	taskContext.runner = r
 	taskContext.ctx, taskContext.cancel = context.WithCancel(m.ctx)
@@ -294,6 +294,7 @@ func (m *Manager) StartingWatchTask() error {
 		return err
 	}
 	if len(tasks.Commands) == 0 {
+		log.Debugf("no profiling task found need to execute")
 		return nil
 	}
 
@@ -342,6 +343,7 @@ func (m *Manager) FlushProfilingData() error {
 	// cleanup the stopped after flush profiling data to make sure all the profiling data been sent
 	defer m.checkStoppedTaskAndRemoved()
 	if len(m.tasks) == 0 {
+		log.Debugf("no profiling task need to flush")
 		return nil
 	}
 

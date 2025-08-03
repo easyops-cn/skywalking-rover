@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+	"strconv"
 	"sync"
 	"time"
 
@@ -48,6 +50,9 @@ type AnalyzeQueue struct {
 	context      *common.AccessLogContext
 	eventQueue   *btf.EventQueue
 	perCPUBuffer int64
+
+	detailSupplier   func() events.SocketDetail
+	supportAnalyzers func(ctx *common.AccessLogContext) []Protocol
 }
 
 func NewAnalyzeQueue(ctx *common.AccessLogContext) (*AnalyzeQueue, error) {
@@ -58,8 +63,11 @@ func NewAnalyzeQueue(ctx *common.AccessLogContext) (*AnalyzeQueue, error) {
 	if int(perCPUBufferSize) < os.Getpagesize() {
 		return nil, fmt.Errorf("the cpu buffer must bigger than %dB", os.Getpagesize())
 	}
-	if ctx.Config.ProtocolAnalyze.Parallels < 1 {
-		return nil, fmt.Errorf("the parallels cannot be small than 1")
+	if ctx.Config.ProtocolAnalyze.AnalyzeParallels < 1 {
+		return nil, fmt.Errorf("the analyze parallels cannot be small than 1")
+	}
+	if ctx.Config.ProtocolAnalyze.ParseParallels < 1 {
+		return nil, fmt.Errorf("the parse parallels cannot be small than 1")
 	}
 	if ctx.Config.ProtocolAnalyze.QueueSize < 1 {
 		return nil, fmt.Errorf("the queue size be small than 1")
@@ -68,66 +76,94 @@ func NewAnalyzeQueue(ctx *common.AccessLogContext) (*AnalyzeQueue, error) {
 	return &AnalyzeQueue{
 		context:      ctx,
 		perCPUBuffer: perCPUBufferSize,
-		eventQueue: btf.NewEventQueue(ctx.Config.ProtocolAnalyze.Parallels, ctx.Config.ProtocolAnalyze.QueueSize, func() btf.PartitionContext {
-			return NewPartitionContext(ctx)
-		}),
+		detailSupplier: func() events.SocketDetail {
+			return &events.SocketDetailEvent{}
+		},
+		supportAnalyzers: func(ctx *common.AccessLogContext) []Protocol {
+			return []Protocol{
+				NewHTTP1Analyzer(ctx, nil),
+				NewHTTP2Analyzer(ctx, nil),
+			}
+		},
 	}, nil
 }
 
 func (q *AnalyzeQueue) Start(ctx context.Context) {
-	q.eventQueue.RegisterReceiver(q.context.BPF.SocketDetailDataQueue, int(q.perCPUBuffer), func() interface{} {
-		return &events.SocketDetailEvent{}
-	}, func(data interface{}) string {
-		return fmt.Sprintf("%d", data.(*events.SocketDetailEvent).GetConnectionID())
-	})
-	q.eventQueue.RegisterReceiver(q.context.BPF.SocketDataUploadEventQueue, int(q.perCPUBuffer), func() interface{} {
-		return &events.SocketDataUploadEvent{}
-	}, func(data interface{}) string {
-		return fmt.Sprintf("%d", data.(*events.SocketDataUploadEvent).ConnectionID)
-	})
+	q.eventQueue = btf.NewEventQueue("socket data analyzer",
+		q.context.Config.ProtocolAnalyze.AnalyzeParallels, q.context.Config.ProtocolAnalyze.QueueSize,
+		func(num int) btf.PartitionContext {
+			return NewPartitionContext(q.context, num, q.supportAnalyzers(q.context))
+		})
+	q.eventQueue.RegisterReceiver(q.context.BPF.SocketDetailQueue, int(q.perCPUBuffer),
+		q.context.Config.ProtocolAnalyze.ParseParallels, func() interface{} {
+			return q.detailSupplier()
+		}, func(data interface{}) int {
+			return int(data.(events.SocketDetail).GetConnectionID())
+		})
+	q.eventQueue.RegisterReceiver(q.context.BPF.SocketDataUploadQueue, int(q.perCPUBuffer),
+		q.context.Config.ProtocolAnalyze.ParseParallels, func() interface{} {
+			return &events.SocketDataUploadEvent{Buffer: *buffer.BorrowNewBuffer()}
+		}, func(data interface{}) int {
+			return int(data.(*events.SocketDataUploadEvent).ConnectionID)
+		})
 
 	q.eventQueue.Start(ctx, q.context.BPF.Linker)
 }
 
+func (q *AnalyzeQueue) ChangeDetailSupplier(supplier func() events.SocketDetail) {
+	q.detailSupplier = supplier
+}
+
+func (q *AnalyzeQueue) ChangeSupportAnalyzers(protocols func(ctx *common.AccessLogContext) []Protocol) {
+	q.supportAnalyzers = protocols
+}
+
 type PartitionContext struct {
-	context     *common.AccessLogContext
-	protocolMgr *ProtocolManager
-	connections cmap.ConcurrentMap
+	context      *common.AccessLogContext
+	protocolMgr  *ProtocolManager
+	connections  cmap.ConcurrentMap
+	partitionNum int
 
 	analyzeLocker sync.Mutex
 }
 
-func newPartitionConnection(protocolMgr *ProtocolManager, conID, randomID uint64, protocol enums.ConnectionProtocol) *PartitionConnection {
-	analyzer := protocolMgr.GetProtocol(protocol)
-	return &PartitionConnection{
-		connectionID:     conID,
-		randomID:         randomID,
-		dataBuffer:       buffer.NewBuffer(),
-		protocol:         protocol,
-		protocolAnalyzer: analyzer,
-		protocolMetrics:  analyzer.GenerateConnection(conID, randomID),
+func newPartitionConnection(protocolMgr *ProtocolManager, conID, randomID uint64,
+	protocol enums.ConnectionProtocol, currentDataID uint64) *PartitionConnection {
+	connection := &PartitionConnection{
+		connectionID:       conID,
+		randomID:           randomID,
+		dataBuffers:        make(map[enums.ConnectionProtocol]*buffer.Buffer),
+		protocol:           make(map[enums.ConnectionProtocol]uint64),
+		protocolAnalyzer:   make(map[enums.ConnectionProtocol]Protocol),
+		protocolMetrics:    make(map[enums.ConnectionProtocol]ProtocolMetrics),
+		lastCheckCloseTime: time.Now(),
+	}
+	connection.appendProtocolIfNeed(protocolMgr, conID, randomID, protocol, currentDataID)
+	return connection
+}
+
+func (p *PartitionConnection) appendProtocolIfNeed(protocolMgr *ProtocolManager, conID, randomID uint64,
+	protocol enums.ConnectionProtocol, currentDataID uint64) {
+	if minDataID, exist := p.protocol[protocol]; !exist {
+		analyzer := protocolMgr.GetProtocol(protocol)
+		p.protocol[protocol] = currentDataID
+		p.dataBuffers[protocol] = buffer.NewBuffer()
+		p.protocolAnalyzer[protocol] = analyzer
+		p.protocolMetrics[protocol] = analyzer.GenerateConnection(conID, randomID)
+	} else if currentDataID < minDataID {
+		p.protocol[protocol] = currentDataID
 	}
 }
 
-func NewPartitionContext(ctx *common.AccessLogContext) *PartitionContext {
+func NewPartitionContext(ctx *common.AccessLogContext, num int, protocols []Protocol) *PartitionContext {
 	pc := &PartitionContext{
-		context:     ctx,
-		protocolMgr: NewProtocolManager(ctx),
-		connections: cmap.New(),
+		context:      ctx,
+		protocolMgr:  NewProtocolManager(protocols),
+		connections:  cmap.New(),
+		partitionNum: num,
 	}
 	ctx.ConnectionMgr.RegisterProcessor(pc)
 	return pc
-}
-
-func (p *PartitionContext) OnConnectionClose(event *events.SocketCloseEvent, closeCallback common.ConnectionProcessFinishCallback) {
-	conn, exist := p.connections.Get(p.buildConnectionKey(event.GetConnectionID(), event.GetRandomID()))
-	if !exist {
-		closeCallback()
-		return
-	}
-	connection := conn.(*PartitionConnection)
-	connection.closeCallback = closeCallback
-	connection.closed = true
 }
 
 func (p *PartitionContext) Start(ctx context.Context) {
@@ -139,7 +175,7 @@ func (p *PartitionContext) Start(ctx context.Context) {
 			select {
 			case <-timeTicker.C:
 				// process event with interval
-				p.processEvents()
+				p.ProcessEvents()
 			case <-ctx.Done():
 				timeTicker.Stop()
 				return
@@ -153,7 +189,7 @@ func (p *PartitionContext) Start(ctx context.Context) {
 		for {
 			select {
 			case <-expireTicker.C:
-				p.processExpireEvents()
+				p.ProcessExpireEvents()
 			case <-ctx.Done():
 				expireTicker.Stop()
 				return
@@ -164,44 +200,53 @@ func (p *PartitionContext) Start(ctx context.Context) {
 
 func (p *PartitionContext) Consume(data interface{}) {
 	switch event := data.(type) {
-	case *events.SocketDetailEvent:
-		pid, _ := events.ParseConnectionID(event.ConnectionID)
+	case events.SocketDetail:
+		pid, _ := events.ParseConnectionID(event.GetConnectionID())
 		log.Debugf("receive the socket detail event, connection ID: %d, random ID: %d, pid: %d, data id: %d, "+
-			"function name: %s, package count: %d, package size: %d, l4 duration: %d, ssl: %d",
-			event.ConnectionID, event.RandomID, pid, event.DataID0, event.FunctionName,
-			event.L4PackageCount, event.L4TotalPackageSize, event.L4Duration, event.SSL)
-		if event.Protocol == enums.ConnectionProtocolUnknown {
+			"function name: %s, package count: %d, package size: %d, ssl: %d, protocol: %d",
+			event.GetConnectionID(), event.GetRandomID(), pid, event.DataID(), event.GetFunctionName(),
+			event.GetL4PackageCount(), event.GetL4TotalPackageSize(), event.GetSSL(), event.GetProtocol())
+		if event.GetProtocol() == enums.ConnectionProtocolUnknown {
 			// if the connection protocol is unknown, we just needs to add this into the kernel log
 			forwarder.SendTransferNoProtocolEvent(p.context, event)
 			return
 		}
-		connection := p.getConnectionContext(event.GetConnectionID(), event.GetRandomID(), event.Protocol)
-		connection.appendDetail(p.context, event)
+		connection := p.GetConnectionContext(event.GetConnectionID(), event.GetRandomID(), event.GetProtocol(), event.DataID())
+		connection.AppendDetail(p.context, event)
 	case *events.SocketDataUploadEvent:
 		pid, _ := events.ParseConnectionID(event.ConnectionID)
-		log.Debugf("receive the socket data event, connection ID: %d, random ID: %d, pid: %d, data id: %d, sequence: %d, protocol: %d",
-			event.ConnectionID, event.RandomID, pid, event.DataID0, event.Sequence0, event.Protocol)
-		connection := p.getConnectionContext(event.ConnectionID, event.RandomID, event.Protocol)
-		connection.appendData(event)
+		log.Debugf("receive the socket data event, connection ID: %d, random ID: %d, pid: %d, prev data id: %d, "+
+			"data id: %d, sequence: %d, finished: %t, protocol: %d, size: %d",
+			event.ConnectionID, event.RandomID, pid, event.PrevDataID0, event.DataID0, event.Sequence0, event.IsFinished(),
+			event.Protocol0, event.BufferLen())
+		connection := p.GetConnectionContext(event.ConnectionID, event.RandomID, event.Protocol0, event.DataID0)
+		connection.AppendData(event)
 	}
 }
 
-func (p *PartitionContext) getConnectionContext(connectionID, randomID uint64, protocol enums.ConnectionProtocol) *PartitionConnection {
+func (p *PartitionContext) GetConnectionContext(connectionID, randomID uint64,
+	protocol enums.ConnectionProtocol, currentDataID uint64) *PartitionConnection {
 	conKey := p.buildConnectionKey(connectionID, randomID)
 	conn, exist := p.connections.Get(conKey)
 	if exist {
-		return conn.(*PartitionConnection)
+		connection := conn.(*PartitionConnection)
+		connection.appendProtocolIfNeed(p.protocolMgr, connectionID, randomID, protocol, currentDataID)
+		return connection
 	}
-	result := newPartitionConnection(p.protocolMgr, connectionID, randomID, protocol)
+	result := newPartitionConnection(p.protocolMgr, connectionID, randomID, protocol, currentDataID)
 	p.connections.Set(conKey, result)
 	return result
 }
 
 func (p *PartitionContext) buildConnectionKey(conID, ranID uint64) string {
-	return fmt.Sprintf("%d_%d", conID, ranID)
+	buf := make([]byte, 0, 42) // 21 + 1 + 21
+	buf = strconv.AppendUint(buf, conID, 10)
+	buf = append(buf, '_')
+	buf = strconv.AppendUint(buf, ranID, 10)
+	return string(buf)
 }
 
-func (p *PartitionContext) processEvents() {
+func (p *PartitionContext) ProcessEvents() {
 	// it could be triggered by interval or reach counter
 	// if any trigger bean locked, the other one just ignore process
 	if !p.analyzeLocker.TryLock() {
@@ -215,7 +260,10 @@ func (p *PartitionContext) processEvents() {
 		p.processConnectionEvents(info)
 
 		// if the connection already closed and not contains any buffer data, then delete the connection
-		bufLen := info.dataBuffer.DataLength()
+		var bufLen = 0
+		for _, buf := range info.dataBuffers {
+			bufLen += buf.DataLength()
+		}
 		if bufLen > 0 {
 			return
 		}
@@ -223,10 +271,9 @@ func (p *PartitionContext) processEvents() {
 			p.checkTheConnectionIsAlreadyClose(info)
 		}
 		if info.closed {
-			if info.closeCallback != nil {
-				info.closeCallback()
-			}
 			closedConnections = append(closedConnections, conKey)
+			log.Debugf("detect the connection is already closed, then notify to the callback, connection ID: %d, random ID: %d, partition number: %d",
+				info.connectionID, info.randomID, p.partitionNum)
 		}
 	})
 
@@ -257,7 +304,7 @@ func (p *PartitionContext) checkTheConnectionIsAlreadyClose(con *PartitionConnec
 	}
 }
 
-func (p *PartitionContext) processExpireEvents() {
+func (p *PartitionContext) ProcessExpireEvents() {
 	// the expiry must be mutual exclusion with events processor
 	p.analyzeLocker.Lock()
 	defer p.analyzeLocker.Unlock()
@@ -268,9 +315,11 @@ func (p *PartitionContext) processExpireEvents() {
 }
 
 func (p *PartitionContext) processConnectionExpireEvents(connection *PartitionConnection) {
-	if c := connection.dataBuffer.DeleteExpireEvents(maxBufferExpireDuration); c > 0 {
-		log.Debugf("total removed %d expired socket data events from connection ID: %d, random ID: %d", c,
-			connection.connectionID, connection.randomID)
+	for _, buf := range connection.dataBuffers {
+		if c := buf.DeleteExpireEvents(maxBufferExpireDuration); c > 0 {
+			log.Debugf("total removed %d expired socket data events from connection ID: %d, random ID: %d", c,
+				connection.connectionID, connection.randomID)
+		}
 	}
 }
 
@@ -279,42 +328,30 @@ func (p *PartitionContext) processConnectionEvents(connection *PartitionConnecti
 		return
 	}
 	helper := &AnalyzeHelper{}
-	if err := connection.protocolAnalyzer.Analyze(connection.protocolMetrics, connection.dataBuffer, helper); err != nil {
-		log.Warnf("failed to analyze the %s protocol data: %v", connection.protocol.String(), err)
+
+	// since the socket data/detail are getting unsorted, so rover need to using the minimal data id to analyze to ensure the order
+	sortedProtocols := make([]enums.ConnectionProtocol, 0, len(connection.protocol))
+	for protocol := range connection.protocol {
+		sortedProtocols = append(sortedProtocols, protocol)
+	}
+	sort.Slice(sortedProtocols, func(i, j int) bool {
+		return connection.protocol[sortedProtocols[i]] < connection.protocol[sortedProtocols[j]]
+	})
+	for _, protocol := range sortedProtocols {
+		if err := connection.protocolAnalyzer[protocol].Analyze(connection, helper); err != nil {
+			log.Warnf("failed to analyze the %s protocol data: %v", enums.ConnectionProtocolString(protocol), err)
+		}
 	}
 
 	if helper.ProtocolBreak {
 		// notify the connection manager to skip analyze all data(just sending the detail)
 		connection.skipAllDataAnalyze = true
-		p.context.ConnectionMgr.SkipAllDataAnalyze(connection.connectionID, connection.randomID)
-		connection.dataBuffer.Clean()
+		p.context.ConnectionMgr.SkipAllDataAnalyzeAndDowngradeProtocol(connection.connectionID, connection.randomID)
+		for _, buf := range connection.dataBuffers {
+			for e := buf.BuildDetails().Front(); e != nil; e = e.Next() {
+				forwarder.SendTransferNoProtocolEvent(p.context, e.Value.(events.SocketDetail))
+			}
+			buf.Clean()
+		}
 	}
-}
-
-type PartitionConnection struct {
-	connectionID, randomID uint64
-	dataBuffer             *buffer.Buffer
-	protocol               enums.ConnectionProtocol
-	protocolAnalyzer       Protocol
-	protocolMetrics        ProtocolMetrics
-	closed                 bool
-	closeCallback          common.ConnectionProcessFinishCallback
-	skipAllDataAnalyze     bool
-	lastCheckCloseTime     time.Time
-}
-
-func (p *PartitionConnection) appendDetail(ctx *common.AccessLogContext, detail *events.SocketDetailEvent) {
-	if p.skipAllDataAnalyze {
-		// if the connection is already skip all data analyze, then just send the detail event
-		forwarder.SendTransferNoProtocolEvent(ctx, detail)
-		return
-	}
-	p.dataBuffer.AppendDetailEvent(detail)
-}
-
-func (p *PartitionConnection) appendData(data buffer.SocketDataBuffer) {
-	if p.skipAllDataAnalyze {
-		return
-	}
-	p.dataBuffer.AppendDataEvent(data)
 }

@@ -35,6 +35,7 @@ type Response struct {
 	original     *http.Response
 	headerBuffer *buffer.Buffer
 	bodyBuffer   *buffer.Buffer
+	reader       *Reader
 }
 
 func (r *Response) Headers() http.Header {
@@ -49,15 +50,22 @@ func (r *Response) BodyBuffer() *buffer.Buffer {
 	return r.bodyBuffer
 }
 
+func (r *Response) Reader() *Reader {
+	return r.reader
+}
+
 func (r *Response) Original() *http.Response {
 	return r.original
 }
 
-func ReadResponse(req *Request, buf *buffer.Buffer, readBody bool) (*Response, enums.ParseResult, error) {
-	bufReader := bufio.NewReader(buf)
+func (r *Reader) ReadResponse(req *Request, buf *buffer.Buffer, readBody bool) (*Response, enums.ParseResult, error) {
+	bufReader := newPooledReaderFromBuffer(buf)
+	defer func() {
+		releasePooledReader(bufReader)
+	}()
 	tp := textproto.NewReader(bufReader)
 	resp := &http.Response{}
-	result := &Response{original: resp, req: req}
+	result := &Response{original: resp, req: req, reader: r}
 	result.MessageOpt = &MessageOpt{result}
 
 	headerStartPosition := buf.Position()
@@ -96,13 +104,13 @@ func ReadResponse(req *Request, buf *buffer.Buffer, readBody bool) (*Response, e
 
 	result.buildHeaderBuffer(headerStartPosition, buf, bufReader)
 	if readBody {
-		if b, r, err := result.readFullResponseBody(bufReader, buf); err != nil {
+		b, r, err := result.readFullResponseBody(bufReader, buf)
+		if err != nil {
 			return nil, enums.ParseResultSkipPackage, err
 		} else if r != enums.ParseResultSuccess {
 			return nil, r, nil
-		} else {
-			result.bodyBuffer = b
 		}
+		result.bodyBuffer = b
 	}
 
 	return result, enums.ParseResultSuccess, nil

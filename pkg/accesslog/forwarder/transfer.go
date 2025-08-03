@@ -26,11 +26,11 @@ import (
 )
 
 func init() {
-	registerKernelLogBuilder(common.LogTypeKernelTransfer, kernelTransferLogBuilder)
+	RegisterKernelLogBuilder(common.LogTypeKernelTransfer, kernelTransferLogBuilder)
 }
 
-func SendTransferNoProtocolEvent(context *common.AccessLogContext, event *events.SocketDetailEvent) {
-	context.Queue.AppendKernelLog(common.LogTypeKernelTransfer, event)
+func SendTransferNoProtocolEvent(context *common.AccessLogContext, event events.SocketDetail) {
+	context.Queue.AppendKernelLog(common.NewKernelLogEvent(common.LogTypeKernelTransfer, event))
 }
 
 func kernelTransferLogBuilder(event events.Event) *v3.AccessLogKernelLog {

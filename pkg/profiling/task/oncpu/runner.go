@@ -41,7 +41,7 @@ import (
 
 // $BPF_CLANG and $BPF_CFLAGS are set by the Makefile.
 // nolint
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -no-global-types -target bpfel -cc $BPF_CLANG -cflags $BPF_CFLAGS bpf $REPO_ROOT/bpf/profiling/oncpu.c -- -I$REPO_ROOT/bpf/include
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -no-global-types -target $TARGET -cc $BPF_CLANG -cflags $BPF_CFLAGS bpf $REPO_ROOT/bpf/profiling/oncpu.c -- -I$REPO_ROOT/bpf/include
 
 var log = logger.GetLogger("profiling", "task", "oncpu")
 
@@ -65,7 +65,7 @@ type Runner struct {
 	stopChan        chan bool
 }
 
-func NewRunner(config *base.TaskConfig, moduleMgr *module.Manager) (base.ProfileTaskRunner, error) {
+func NewRunner(config *base.TaskConfig, _ *module.Manager) (base.ProfileTaskRunner, error) {
 	if config.OnCPU.Period == "" {
 		return nil, fmt.Errorf("please provide the ON_CPU dump period")
 	}
@@ -82,7 +82,7 @@ func NewRunner(config *base.TaskConfig, moduleMgr *module.Manager) (base.Profile
 	}, nil
 }
 
-func (r *Runner) Init(task *base.ProfilingTask, processes []api.ProcessInterface) error {
+func (r *Runner) Init(_ *base.ProfilingTask, processes []api.ProcessInterface) error {
 	if len(processes) != 1 {
 		return fmt.Errorf("the processes count must be 1, current is: %d", len(processes))
 	}
@@ -103,7 +103,7 @@ func (r *Runner) Init(task *base.ProfilingTask, processes []api.ProcessInterface
 	return nil
 }
 
-func (r *Runner) Run(ctx context.Context, notify base.ProfilingRunningSuccessNotify) error {
+func (r *Runner) Run(_ context.Context, notify base.ProfilingRunningSuccessNotify) error {
 	// load bpf
 	objs := bpfObjects{}
 	spec, err := loadBpf()
@@ -135,6 +135,7 @@ func (r *Runner) Run(ctx context.Context, notify base.ProfilingRunningSuccessNot
 	if err != nil {
 		return err
 	}
+	log.Debugf("success running on cpu profiling, perf event fds: %v", perfEvents)
 
 	// notify start success
 	notify()
@@ -218,6 +219,7 @@ func (r *Runner) FlushData() ([]*v3.EBPFProfilingData, error) {
 	stacks := r.bpf.Stacks
 	result := make([]*v3.EBPFProfilingData, 0)
 	stackSymbols := make([]uint64, 100)
+	count := 0
 	for iterate.Next(&stack, &counter) {
 		metadatas := make([]*v3.EBPFProfilingStackMetadata, 0)
 		// kernel stack
@@ -244,6 +246,7 @@ func (r *Runner) FlushData() ([]*v3.EBPFProfilingData, error) {
 		}
 		r.stackCounter[stack] = counter
 		if dumpCount <= 0 {
+			log.Debugf("the dump count is 0 for stack: %v", stack)
 			continue
 		}
 
@@ -255,7 +258,9 @@ func (r *Runner) FlushData() ([]*v3.EBPFProfilingData, error) {
 				},
 			},
 		})
+		count++
 	}
+	log.Debugf("total found stacks: %d", count)
 
 	// close the flush data notify if exists
 	if r.flushDataNotify != nil {

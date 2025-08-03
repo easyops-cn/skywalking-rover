@@ -172,6 +172,7 @@ func (a *ProtocolAnalyzer) processConnectionEvents(connection *connectionInfo) {
 	// reset the status for prepare reading
 	metrics := connection.metrics
 	connectionID := connection.connectionID
+	randomID := connection.randomID
 	connection.buffer.ResetForLoopReading()
 	// loop to read the protocol data
 	for {
@@ -181,11 +182,11 @@ func (a *ProtocolAnalyzer) processConnectionEvents(connection *connectionInfo) {
 			return
 		}
 
-		result := a.protocol.ParseProtocol(connectionID, metrics, connection.buffer)
+		result := a.protocol.ParseProtocol(connectionID, randomID, metrics, connection.buffer)
 		finishReading := false
 		switch result {
 		case enums.ParseResultSuccess:
-			finishReading = connection.buffer.RemoveReadElements()
+			finishReading = connection.buffer.RemoveReadElements(true)
 		case enums.ParseResultSkipPackage:
 			finishReading = connection.buffer.SkipCurrentElement()
 		}
@@ -199,7 +200,7 @@ func (a *ProtocolAnalyzer) processConnectionEvents(connection *connectionInfo) {
 
 func (a *ProtocolAnalyzer) processConnectionExpireEvents(connection *connectionInfo, expireDuration time.Duration) {
 	if c := connection.buffer.DeleteExpireEvents(expireDuration); c > 0 {
-		log.Debugf("total removed %d expired events for %s protocol", c, a.protocol.Protocol().String())
+		log.Debugf("total removed %d expired events for %s protocol", c, enums.ConnectionProtocolString(a.protocol.Protocol()))
 	}
 }
 

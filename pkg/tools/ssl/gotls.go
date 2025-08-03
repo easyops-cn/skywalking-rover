@@ -85,7 +85,7 @@ func (r *Register) GoTLS(symbolAddrMap *ebpf.Map, write, writeRet, read, readRet
 		if buildVersionSymbol == nil {
 			return false, nil
 		}
-		pidExeFile := host.GetFileInHost(fmt.Sprintf("/proc/%d/exe", r.pid))
+		pidExeFile := host.GetHostProcInHost(fmt.Sprintf("%d/exe", r.pid))
 		elfFile, err := elf.NewFile(pidExeFile)
 		if err != nil {
 			return false, fmt.Errorf("read executable file error: %v", err)
@@ -206,7 +206,7 @@ func (r *Register) generateGOTLSSymbolOffsets(register *Register, elfFile *elf.F
 
 	sym := register.SearchSymbol(func(a, b string) bool {
 		return a == b
-	}, "go.itab.*net.TCPConn,net.Conn")
+	}, "go.itab.*net.TCPConn,net.Conn", "go:itab.*net.TCPConn,net.Conn")
 	if sym == nil {
 		log.Warnf("could not found the tcp connection symbol: go.itab.*net.TCPConn,net.Conn")
 		return nil, nil
@@ -265,13 +265,14 @@ func (r *Register) assignGoTLSArgsLocation(err error, function *elf.FunctionInfo
 	if args == nil {
 		return fmt.Errorf("the args is not found, function: %s, args name: %s", function.Name(), argName)
 	}
-	if args.Location.Type == elf.ArgLocationTypeStack {
+	switch args.Location.Type {
+	case elf.ArgLocationTypeStack:
 		dest.Type = GoTLSArgsLocationTypeStack
 		dest.Offset = uint32(args.Location.Offset) + kSPOffset
-	} else if args.Location.Type == elf.ArgLocationTypeRegister {
+	case elf.ArgLocationTypeRegister:
 		dest.Type = GoTLSArgsLocationTypeRegister
 		dest.Offset = uint32(args.Location.Offset)
-	} else {
+	default:
 		return fmt.Errorf("the location type is not support, function: %s, args name: %s, type: %d",
 			function.Name(), argName, args.Location.Type)
 	}

@@ -28,15 +28,15 @@ import (
 )
 
 type NetworkHTTPErrorRateChecker struct {
-	*common.HTTPBasedChecker[*processNetworkResponseErrorStatics]
+	*common.HTTPBasedChecker
 }
 
 func NewNetworkResponseErrorChecker() *NetworkHTTPErrorRateChecker {
 	return &NetworkHTTPErrorRateChecker{}
 }
 
-func (n *NetworkHTTPErrorRateChecker) Init(config *base.ContinuousConfig) error {
-	n.HTTPBasedChecker = common.NewHTTPBasedChecker[*processNetworkResponseErrorStatics](
+func (n *NetworkHTTPErrorRateChecker) Init(*base.ContinuousConfig) error {
+	n.HTTPBasedChecker = common.NewHTTPBasedChecker(
 		base.CheckTypeHTTPErrorRate, func(val string) (float64, error) {
 			v, err := strconv.ParseFloat(val, 64)
 			if err != nil {

@@ -28,17 +28,17 @@ core:
     # The TLS switch
     enable_TLS: ${ROVER_BACKEND_ENABLE_TLS:false}
     # The file path of client.pem. The config only works when opening the TLS switch.
-    client_pem_path: ${ROVER_BACKEND_PEM_PATH:"client.pem"}
+    client_pem_path: ${ROVER_BACKEND_PEM_PATH:}
     # The file path of client.key. The config only works when opening the TLS switch.
-    client_key_path: ${ROVER_BACKEND_KEY_PATH:"client.key"}
+    client_key_path: ${ROVER_BACKEND_KEY_PATH:}
     # InsecureSkipVerify controls whether a client verifies the server's certificate chain and host name.
     insecure_skip_verify: ${ROVER_BACKEND_INSECURE_SKIP_VERIFY:false}
     # The file path oca.pem. The config only works when opening the TLS switch.
-    ca_pem_path: ${ROVER_BACKEND_CA_PEM_PATH:"ca.pem"}
+    ca_pem_path: ${ROVER_BACKEND_CA_PEM_PATH:}
     # How frequently to check the connection(second)
     check_period: ${ROVER_BACKEND_CHECK_PERIOD:5}
     # The auth value when send request
-    authentication: ${ROVER_BACKEND_AUTHENTICATION:""}
+    authentication: ${ROVER_BACKEND_AUTHENTICATION:}
 
 process_discovery:
   # The period of report or keep alive process(second)
@@ -140,10 +140,27 @@ access_log:
     max_count: ${ROVER_ACCESS_LOG_FLUSH_MAX_COUNT:10000}
     # The period of flush access log to the backend
     period: ${ROVER_ACCESS_LOG_FLUSH_PERIOD:5s}
+  connection_analyze:
+    # The size of connection buffer on each CPU
+    per_cpu_buffer: ${ROVER_ACCESS_LOG_CONNECTION_ANALYZE_PER_CPU_BUFFER:200KB}
+    # The count of parallel connection event parse
+    parse_parallels: ${ROVER_ACCESS_LOG_CONNECTION_ANALYZE_PARSE_PARALLELS:1}
+    # The count of parallel connection analyzer
+    analyze_parallels: ${ROVER_ACCESS_LOG_CONNECTION_ANALYZE_PARALLELS:1}
+    # The size of per paralleled analyzer queue
+    queue_size: ${ROVER_ACCESS_LOG_CONNECTION_ANALYZE_QUEUE_SIZE:2000}
   protocol_analyze:
     # The size of socket data buffer on each CPU
     per_cpu_buffer: ${ROVER_ACCESS_LOG_PROTOCOL_ANALYZE_PER_CPU_BUFFER:400KB}
+    # The count of parallel protocol event parse
+    parse_parallels: ${ROVER_ACCESS_LOG_PROTOCOL_ANALYZE_PARSE_PARALLELS:2}
     # The count of parallel protocol analyzer
-    parallels: ${ROVER_ACCESS_LOG_PROTOCOL_ANALYZE_PARALLELS:2}
+    analyze_parallels: ${ROVER_ACCESS_LOG_PROTOCOL_ANALYZE_PARALLELS:2}
     # The size of per paralleled analyzer queue
     queue_size: ${ROVER_ACCESS_LOG_PROTOCOL_ANALYZE_QUEUE_SIZE:5000}
+
+pprof:
+  # Is active the pprof
+  active: ${ROVER_PPROF_ACTIVE:false}
+  # The bind port of the pprof HTTP server
+  port: ${ROVER_PPROF_PORT:6060}

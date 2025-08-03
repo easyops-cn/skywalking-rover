@@ -25,15 +25,18 @@ import (
 )
 
 func init() {
-	registerKernelLogBuilder(common.LogTypeClose, closeLogBuilder)
+	RegisterKernelLogBuilder(common.LogTypeClose, closeLogBuilder)
 }
 
 func SendCloseEvent(context *common.AccessLogContext, event *common.CloseEventWithNotify) {
-	context.Queue.AppendKernelLog(common.LogTypeClose, event)
+	context.Queue.AppendKernelLog(common.NewKernelLogEvent(common.LogTypeClose, event))
 }
 
 func closeLogBuilder(event events.Event) *v3.AccessLogKernelLog {
 	closeEvent := event.(*common.CloseEventWithNotify)
+	if closeEvent.StartTime == 0 {
+		return nil
+	}
 	closeOp := &v3.AccessLogKernelCloseOperation{}
 	closeOp.StartTime = BuildOffsetTimestamp(closeEvent.StartTime)
 	closeOp.EndTime = BuildOffsetTimestamp(closeEvent.EndTime)
